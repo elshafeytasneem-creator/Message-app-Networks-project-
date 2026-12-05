@@ -1,0 +1,75 @@
+"""Track active WebSocket connections and send encoded messages."""
+
+import logging
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any
+
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(eq=False)
+class ConnectionInfo:
+    """Store metadata for one active WebSocket connection."""
+
+    websocket: Any
+    username: str
+    codec: Any
+    connected_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class ConnectionManager:
+    """Manage a user's active connections, including multiple devices."""
+
+    def __init__(self) -> None:
+        self._connections: dict[str, set[ConnectionInfo]] = {}
+        self._by_socket: dict[Any, ConnectionInfo] = {}
+
+    def connect(self, username: str, websocket: Any, codec: Any) -> ConnectionInfo:
+        """Register a socket without accepting the WebSocket handshake."""
+        self.disconnect(websocket)
+        connection = ConnectionInfo(websocket, username, codec)
+        self._connections.setdefault(username, set()).add(connection)
+        self._by_socket[websocket] = connection
+        return connection
+
+    def disconnect(self, websocket: Any) -> None:
+        """Remove a socket from tracking without closing it; safe to call repeatedly."""
+        connection = self._by_socket.pop(websocket, None)
+        if connection is None:
+            return
+
+        user_connections = self._connections[connection.username]
+        user_connections.discard(connection)
+        if not user_connections:
+            del self._connections[connection.username]
+
+    def get_connections(self, username: str) -> list[ConnectionInfo]:
+        """Return a copy of the active connection records for a user."""
+        return list(self._connections.get(username, set()))
+
+    def online_users(self) -> list[str]:
+        """Return the usernames that currently have active connections."""
+        return list(self._connections)
+
+    def count(self) -> int:
+        """Return the number of active sockets, not the number of users."""
+        return len(self._by_socket)
+
+    async def send_to_user(self, username: str, message_obj: Any) -> int:
+        """Encode and send to every device, removing failed sockets independently."""
+        sent = 0
+        for connection in self.get_connections(username):
+            try:
+                encoder = getattr(connection.codec, "encode", connection.codec)
+                await connection.websocket.send_text(encoder(message_obj))
+            except Exception:
+                logger.exception("Failed to send message to user %s", username)
+                self.disconnect(connection.websocket)
+            else:
+                sent += 1
+        return sent
+
+
+manager = ConnectionManager()
