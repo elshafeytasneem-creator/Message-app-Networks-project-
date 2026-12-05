@@ -1,6 +1,7 @@
 fastapi
 uvicorn[standard]
 bcrypt
-pytest  # test runner
 websockets
-httpx  # test HTTP client
+# Test dependencies
+pytest
+httpx
