@@ -56,9 +56,9 @@ def test_malformed_frame_returns_error_and_connection_remains_usable():
         websocket.send_text("{")
         assert websocket.receive_json()["code"] == "BAD_FORMAT"
 
-        message = {"type": "msg", "payload": "still connected"}
+        message = {"type": "ping"}
         websocket.send_json(message)
-        assert websocket.receive_json() == message
+        assert websocket.receive_json() == {"type": "pong"}
         assert manager.count() == 1
 
 
@@ -75,6 +75,8 @@ def test_two_clients_can_be_connected_at_once():
         assert manager.count() == 2
 
         first.close()
+        with pytest.raises(WebSocketDisconnect):
+            first.receive_text()
         assert manager.count() == 1
         second.close()
 

@@ -10,7 +10,8 @@ from fastapi.staticfiles import StaticFiles
 from . import config
 from .config import HOST, PORT
 from .connections import ConnectionInfo, manager
-from .stubs import get_codec, handle_message, validate_token
+from .message_router import handle_message
+from .stubs import get_codec, validate_token
 
 
 logger = logging.getLogger(__name__)

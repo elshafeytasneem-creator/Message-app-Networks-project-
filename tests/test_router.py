@@ -1,0 +1,255 @@
+import asyncio
+import json
+import uuid
+
+import pytest
+
+from server import message_router, stubs
+from server.connections import manager
+
+
+class FakeSocket:
+    def __init__(self, fail=False):
+        self.fail = fail
+        self.sent = []
+
+    async def send_text(self, text):
+        if self.fail:
+            raise RuntimeError("socket send failed")
+        self.sent.append(text)
+
+    @property
+    def messages(self):
+        return [json.loads(frame) for frame in self.sent]
+
+
+class FakeCodec:
+    @staticmethod
+    def encode(message):
+        return json.dumps(message)
+
+
+@pytest.fixture(autouse=True)
+def reset_router_state():
+    for username in manager.online_users():
+        for info in manager.get_connections(username):
+            manager.disconnect(info.websocket)
+    stubs.reset_stub_data()
+    message_router._dedupe_cache.clear()
+    yield
+    for username in manager.online_users():
+        for info in manager.get_connections(username):
+            manager.disconnect(info.websocket)
+    stubs.reset_stub_data()
+    message_router._dedupe_cache.clear()
+
+
+def connect(username, socket=None):
+    socket = socket or FakeSocket()
+    info = manager.connect(username, socket, FakeCodec())
+    return info, socket
+
+
+def private_message(recipient="bob", **fields):
+    message = {
+        "type": "msg",
+        "msg_id": str(uuid.uuid4()),
+        "recipient": recipient,
+        "payload": "hello",
+    }
+    message.update(fields)
+    return message
+
+
+def group_message(group_id=1, **fields):
+    message = {
+        "type": "group_msg",
+        "msg_id": str(uuid.uuid4()),
+        "group_id": group_id,
+        "payload": "hello group",
+    }
+    message.update(fields)
+    return message
+
+
+def test_private_delivery_sends_ack_before_delivering():
+    alice_info, alice = connect("alice")
+    _, bob = connect("bob")
+
+    asyncio.run(message_router.handle_message(alice_info, private_message()))
+
+    assert alice.messages[0]["type"] == "ack"
+    assert bob.messages[0]["type"] == "msg"
+    assert alice.messages[0]["seq"] == bob.messages[0]["seq"]
+    assert bob.messages[0]["sender"] == "alice"
+
+
+def test_duplicate_message_resends_ack_without_storing_or_forwarding():
+    alice_info, alice = connect("alice")
+    _, bob = connect("bob")
+    message = private_message()
+
+    asyncio.run(message_router.handle_message(alice_info, message))
+    asyncio.run(message_router.handle_message(alice_info, message))
+
+    assert len(alice.messages) == 2
+    assert alice.messages[0] == alice.messages[1]
+    assert len(bob.messages) == 1
+    assert len(stubs._messages_by_id) == 1
+
+
+def test_offline_recipient_receives_message_in_sync_batch():
+    alice_info, alice = connect("alice")
+    asyncio.run(message_router.handle_message(alice_info, private_message()))
+    bob_info, bob = connect("bob")
+
+    asyncio.run(message_router.handle_message(bob_info, {"type": "sync"}))
+
+    assert alice.messages[0]["type"] == "ack"
+    assert bob.messages[0]["type"] == "sync_batch"
+    assert len(bob.messages[0]["messages"]) == 1
+    assert bob.messages[0]["messages"][0]["recipient"] == "bob"
+
+
+def test_sync_returns_only_messages_after_latest_sequence():
+    alice_info, _ = connect("alice")
+    for _ in range(3):
+        asyncio.run(message_router.handle_message(alice_info, private_message()))
+    bob_info, bob = connect("bob")
+
+    asyncio.run(
+        message_router.handle_message(
+            bob_info, {"type": "sync", "last_seen_seq": 2}
+        )
+    )
+
+    messages = bob.messages[0]["messages"]
+    assert [message["seq"] for message in messages] == [3]
+
+
+def test_private_message_is_forwarded_to_other_sender_devices():
+    alice_info, origin = connect("alice")
+    _, other_device = connect("alice")
+    _, bob = connect("bob")
+
+    asyncio.run(message_router.handle_message(alice_info, private_message()))
+
+    assert [message["type"] for message in origin.messages] == ["ack"]
+    assert other_device.messages[0]["type"] == "msg"
+    assert bob.messages[0]["type"] == "msg"
+
+
+def test_private_message_to_self_reaches_other_devices_once():
+    alice_info, origin = connect("alice")
+    _, other_device = connect("alice")
+
+    asyncio.run(
+        message_router.handle_message(
+            alice_info, private_message(recipient="alice")
+        )
+    )
+
+    assert [message["type"] for message in origin.messages] == ["ack"]
+    assert [message["type"] for message in other_device.messages] == ["msg"]
+
+
+def test_client_cannot_spoof_sender():
+    alice_info, _ = connect("alice")
+    _, bob = connect("bob")
+
+    asyncio.run(
+        message_router.handle_message(
+            alice_info, private_message(sender="bob")
+        )
+    )
+
+    assert bob.messages[0]["sender"] == "alice"
+
+
+def test_group_message_fans_out_and_non_member_is_rejected():
+    alice_info, alice = connect("alice")
+    _, bob = connect("bob")
+    _, carol = connect("carol")
+    dave_info, dave = connect("dave")
+
+    asyncio.run(message_router.handle_message(alice_info, group_message()))
+    asyncio.run(message_router.handle_message(dave_info, group_message()))
+
+    assert alice.messages[0]["type"] == "ack"
+    assert bob.messages[0]["type"] == "group_msg"
+    assert carol.messages[0]["type"] == "group_msg"
+    assert dave.messages[0]["code"] == "NOT_IN_GROUP"
+    assert len(stubs._messages_by_id) == 1
+
+
+def test_failed_recipient_socket_does_not_block_other_deliveries():
+    alice_info, _ = connect("alice")
+    _, alice_other = connect("alice")
+    _, failing_bob = connect("bob", FakeSocket(fail=True))
+    _, working_bob = connect("bob")
+
+    asyncio.run(message_router.handle_message(alice_info, private_message()))
+
+    assert manager.count() == 3
+    assert alice_other.messages[0]["type"] == "msg"
+    assert working_bob.messages[0]["type"] == "msg"
+    assert failing_bob.sent == []
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        None,
+        {"type": "missing"},
+        {"type": "msg", "msg_id": "not-a-uuid", "recipient": "bob", "payload": "x"},
+        {"type": "msg", "msg_id": str(uuid.uuid4()), "payload": "x"},
+    ],
+)
+def test_bad_input_returns_bad_format_only_to_sender(message):
+    alice_info, alice = connect("alice")
+    _, another_alice = connect("alice")
+
+    asyncio.run(message_router.handle_message(alice_info, message))
+
+    assert alice.messages[0]["code"] == "BAD_FORMAT"
+    assert another_alice.messages == []
+
+
+def test_unknown_recipient_returns_unknown_user():
+    alice_info, alice = connect("alice")
+
+    asyncio.run(
+        message_router.handle_message(
+            alice_info, private_message(recipient="missing-user")
+        )
+    )
+
+    assert alice.messages[0]["code"] == "UNKNOWN_USER"
+
+
+def test_ping_receives_pong():
+    alice_info, alice = connect("alice")
+
+    asyncio.run(message_router.handle_message(alice_info, {"type": "ping"}))
+
+    assert alice.messages == [{"type": "pong"}]
+
+
+def test_dedupe_cache_evicts_oldest_entry(monkeypatch):
+    monkeypatch.setattr(message_router.config, "DEDUPE_CACHE_SIZE", 2)
+    alice_info, alice = connect("alice")
+    _, bob = connect("bob")
+    messages = [private_message() for _ in range(3)]
+
+    for message in messages:
+        asyncio.run(message_router.handle_message(alice_info, message))
+
+    assert list(message_router._dedupe_cache) == [
+        messages[1]["msg_id"],
+        messages[2]["msg_id"],
+    ]
+    asyncio.run(message_router.handle_message(alice_info, messages[0]))
+
+    assert len(bob.messages) == 3
+    assert alice.messages[-1]["seq"] == 1
+    assert len(stubs._messages_by_id) == 3
