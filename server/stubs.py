@@ -544,3 +544,6 @@ def encode_custom(envelope: dict[str, Any]) -> str:
         else:
             frame.append(f"{key}={_escape_custom(value, allow_equals=False)}")
     return "|".join(frame)
+
+
+reset_stub_data()

@@ -1,10 +1,11 @@
+import importlib
 from contextlib import ExitStack
 
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from server import config, server as server_module
+from server import config, server as server_module, stubs
 from server.connections import manager
 from server.server import app
 
@@ -28,6 +29,13 @@ def test_valid_connection_registers_and_disconnects():
         websocket.close()
 
     assert manager.count() == 0
+
+
+def test_stub_seed_users_are_loaded_when_module_starts():
+    importlib.reload(stubs)
+
+    assert stubs.validate_token("alice-token").username == "alice"
+    assert stubs.validate_token("bob-token").username == "bob"
 
 
 def test_stats_endpoint_matches_contract_shape(monkeypatch):
