@@ -279,18 +279,6 @@ def get_history(user_id: int, with_username: str) -> list[MessageRecord]:
     ]
 
 
-def snapshot() -> dict[str, int | float]:
-    return {
-        "active_connections": 0,
-        "messages_sent": 0,
-        "messages_received": 0,
-        "messages_per_second": 0.0,
-        "bytes_sent": 0,
-        "bytes_received": 0,
-        "bytes_per_second": 0.0,
-    }
-
-
 def _is_nonnegative_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 

@@ -16,6 +16,7 @@ from .dependencies import (
     get_user_by_id,
     get_user_by_username,
     store_message,
+    track_received,
 )
 
 
@@ -27,11 +28,13 @@ def error(code: str, detail: str) -> dict[str, str]:
     return {"type": "error", "code": code, "detail": detail}
 
 
-async def reply(info: ConnectionInfo, obj: dict[str, Any]) -> None:
+async def reply(
+    info: ConnectionInfo, obj: dict[str, Any], message_count: int = 0
+) -> None:
     """Encode and send one response to its originating connection."""
     try:
         encoded = await call_maybe_async(info.codec.encode, obj)
-        await info.websocket.send_text(encoded)
+        await manager.send_encoded(info.websocket, encoded, message_count)
     except Exception:
         logger.exception("Could not reply to username=%s", info.username)
         manager.disconnect(info.websocket)
@@ -165,6 +168,8 @@ async def _handle_private_message(
     )
     seq = _result_seq(result)
     _cache_seq(msg_id, seq)
+    if not _is_existing_record(result):
+        track_received(message_count=1)
     await reply(info, {"type": "ack", "msg_id": msg_id, "seq": seq})
     if _is_existing_record(result):
         return
@@ -181,10 +186,10 @@ async def _handle_private_message(
     if message["recipient"] == info.username:
         await _deliver_to_other_connections(info, outgoing)
     else:
-        await manager.send_to_user(message["recipient"], outgoing)
+        await manager.send_to_user(
+            message["recipient"], outgoing, message_count=1
+        )
         await _deliver_to_other_connections(info, outgoing)
-
-    # TODO: Add message and byte stats hooks after delivery.
 
 
 async def _handle_group_message(
@@ -233,6 +238,8 @@ async def _handle_group_message(
     )
     seq = _result_seq(result)
     _cache_seq(msg_id, seq)
+    if not _is_existing_record(result):
+        track_received(message_count=1)
     await reply(info, {"type": "ack", "msg_id": msg_id, "seq": seq})
     if _is_existing_record(result):
         return
@@ -261,15 +268,13 @@ async def _handle_group_message(
             if username == info.username:
                 await _deliver_to_other_connections(info, outgoing)
             else:
-                await manager.send_to_user(username, outgoing)
+                await manager.send_to_user(
+                    username, outgoing, message_count=1
+                )
         except Exception:
             logger.exception(
                 "Could not deliver group message to username=%s", username
             )
-
-    # TODO: Add message and byte stats hooks after delivery.
-
-
 async def _deliver_to_other_connections(
     info: ConnectionInfo, message: dict[str, Any]
 ) -> None:
@@ -278,7 +283,9 @@ async def _deliver_to_other_connections(
             continue
         try:
             encoded = await call_maybe_async(connection.codec.encode, message)
-            await connection.websocket.send_text(encoded)
+            await manager.send_encoded(
+                connection.websocket, encoded, message_count=1
+            )
         except Exception:
             logger.exception("Could not forward message to username=%s", info.username)
             manager.disconnect(connection.websocket)
@@ -334,7 +341,11 @@ async def _handle_sync(info: ConnectionInfo, message: dict[str, Any]) -> None:
                 "created_at": _record_value(record, "created_at"),
             }
         messages.append(outgoing)
-    await reply(info, {"type": "sync_batch", "messages": messages})
+    await reply(
+        info,
+        {"type": "sync_batch", "messages": messages},
+        message_count=len(messages),
+    )
 
 
 async def _handle_ping(info: ConnectionInfo, message: dict[str, Any]) -> None:

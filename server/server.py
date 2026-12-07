@@ -15,6 +15,7 @@ from .dependencies import (
     encode_json,
     get_codec,
     snapshot,
+    track_received,
     validate_token,
 )
 from .message_router import handle_message
@@ -36,13 +37,20 @@ app = FastAPI()
 
 @app.get("/stats")
 async def stats_endpoint() -> dict[str, int | float]:
-    """Return the contract stats snapshot with the live socket count."""
+    """Return the contract stats snapshot."""
     stats = await call_maybe_async(snapshot)
-    if not isinstance(stats, dict):
-        raise TypeError("stats.snapshot() must return a dictionary")
-    response = dict(stats)
-    response["active_connections"] = manager.count()
-    return response
+    expected_fields = (
+        "active_connections",
+        "messages_sent",
+        "messages_received",
+        "messages_per_second",
+        "bytes_sent",
+        "bytes_received",
+        "bytes_per_second",
+    )
+    if not isinstance(stats, dict) or not all(key in stats for key in expected_fields):
+        raise TypeError("stats.snapshot() must return the contract StatsSnapshot fields")
+    return {key: stats[key] for key in expected_fields}
 
 
 async def _ping_connection(
@@ -54,7 +62,7 @@ async def _ping_connection(
             await asyncio.sleep(config.PING_INTERVAL)
             pong_event.clear()
             encoded = await call_maybe_async(info.codec.encode, {"type": "ping"})
-            await websocket.send_text(encoded)
+            await manager.send_encoded(websocket, encoded)
             await asyncio.wait_for(pong_event.wait(), config.PONG_TIMEOUT)
     except asyncio.TimeoutError:
         logger.warning("Ping timed out for username=%s", info.username)
@@ -85,7 +93,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 encode_json,
                 {"type": "error", "code": "UNKNOWN_PROTO", "detail": "Unknown protocol"},
             )
-            await websocket.send_text(message)
+            await manager.send_encoded(websocket, message)
             await websocket.close(code=1008)
             return
 
@@ -98,7 +106,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 codec.encode,
                 {"type": "error", "code": "UNAUTHORIZED", "detail": "Invalid token"},
             )
-            await websocket.send_text(message)
+            await manager.send_encoded(websocket, message)
             await websocket.close(code=1008)
             return
 
@@ -110,6 +118,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         while True:
             try:
                 frame = await websocket.receive_text()
+                track_received(byte_count=len(frame.encode("utf-8")))
                 message = await call_maybe_async(codec.decode, frame)
                 if message == "BAD_FORMAT":
                     await handle_message(info, None)
@@ -131,9 +140,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                             "detail": "Malformed frame",
                         },
                     )
-                    await websocket.send_text(
-                        encoded
-                    )
+                    await manager.send_encoded(websocket, encoded)
                 except Exception:
                     logger.exception("Failed to send frame error for username=%s", username)
     except WebSocketDisconnect:

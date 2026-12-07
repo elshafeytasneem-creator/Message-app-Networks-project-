@@ -4,7 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from server import config
+from server import config, server as server_module
 from server.connections import manager
 from server.server import app
 
@@ -30,7 +30,21 @@ def test_valid_connection_registers_and_disconnects():
     assert manager.count() == 0
 
 
-def test_stats_endpoint_matches_contract_shape():
+def test_stats_endpoint_matches_contract_shape(monkeypatch):
+    monkeypatch.setattr(
+        server_module,
+        "snapshot",
+        lambda: {
+            "active_connections": 0,
+            "messages_sent": 0,
+            "messages_received": 0,
+            "messages_per_second": 0.0,
+            "bytes_sent": 0,
+            "bytes_received": 0,
+            "bytes_per_second": 0.0,
+            "extension_metric": 123,
+        },
+    )
     response = TestClient(app).get("/stats")
 
     assert response.status_code == 200

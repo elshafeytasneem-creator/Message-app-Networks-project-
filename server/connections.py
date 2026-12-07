@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from .dependencies import call_maybe_async
+from .dependencies import call_maybe_async, track_sent
 
 logger = logging.getLogger(__name__)
 
@@ -58,14 +58,31 @@ class ConnectionManager:
         """Return the number of active sockets, not the number of users."""
         return len(self._by_socket)
 
-    async def send_to_user(self, username: str, message_obj: Any) -> int:
+    async def send_encoded(
+        self, websocket: Any, encoded_text: str, message_count: int = 0
+    ) -> None:
+        """Write one encoded frame and record it only after a successful send."""
+        await websocket.send_text(encoded_text)
+        try:
+            track_sent(len(encoded_text.encode("utf-8")), message_count)
+        except Exception:
+            try:
+                logger.exception("Could not record sent traffic")
+            except Exception:
+                pass
+
+    async def send_to_user(
+        self, username: str, message_obj: Any, message_count: int = 0
+    ) -> int:
         """Encode and send to every device, removing failed sockets independently."""
         sent = 0
         for connection in self.get_connections(username):
             try:
                 encoder = getattr(connection.codec, "encode", connection.codec)
                 encoded = await call_maybe_async(encoder, message_obj)
-                await connection.websocket.send_text(encoded)
+                await self.send_encoded(
+                    connection.websocket, encoded, message_count
+                )
             except Exception:
                 logger.exception("Failed to send message to user %s", username)
                 self.disconnect(connection.websocket)

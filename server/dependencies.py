@@ -1,8 +1,14 @@
 """External module boundary for the server and its temporary Phase 2 stubs."""
 
 import inspect
+import logging
 from typing import Any, Callable
 
+from .stats import (
+    record_received as _record_received,
+    record_sent as _record_sent,
+    snapshot,
+)
 from .stubs import (
     create_group,
     decode_text,
@@ -18,7 +24,6 @@ from .stubs import (
     get_user_by_username,
     join_group,
     register_user,
-    snapshot,
     store_message,
     validate_token,
     verify_login,
@@ -29,7 +34,10 @@ from .stubs import (
 #                       get_messages_after, get_history, create_group, join_group,
 #                       get_group_members, get_user_by_username)
 # from protocols import decode_text, encode_json, encode_custom  # M3 Python codec
-# from server.stats import snapshot  # M4 stats.py; that file is not present yet
+# from server.stats import record_received, record_sent, snapshot  # M4 stats.py
+
+
+logger = logging.getLogger(__name__)
 
 
 async def call_maybe_async(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -38,6 +46,26 @@ async def call_maybe_async(function: Callable[..., Any], *args: Any, **kwargs: A
     if inspect.isawaitable(result):
         return await result
     return result
+
+
+def track_sent(byte_count: int, message_count: int = 0) -> None:
+    try:
+        _record_sent(byte_count, message_count)
+    except Exception:
+        try:
+            logger.exception("Could not record sent traffic")
+        except Exception:
+            pass
+
+
+def track_received(byte_count: int = 0, message_count: int = 0) -> None:
+    try:
+        _record_received(byte_count, message_count)
+    except Exception:
+        try:
+            logger.exception("Could not record received traffic")
+        except Exception:
+            pass
 
 
 class CodecAdapter:
