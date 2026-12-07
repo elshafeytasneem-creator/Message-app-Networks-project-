@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from .dependencies import call_maybe_async
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +64,8 @@ class ConnectionManager:
         for connection in self.get_connections(username):
             try:
                 encoder = getattr(connection.codec, "encode", connection.codec)
-                await connection.websocket.send_text(encoder(message_obj))
+                encoded = await call_maybe_async(encoder, message_obj)
+                await connection.websocket.send_text(encoded)
             except Exception:
                 logger.exception("Failed to send message to user %s", username)
                 self.disconnect(connection.websocket)

@@ -30,11 +30,27 @@ def test_valid_connection_registers_and_disconnects():
     assert manager.count() == 0
 
 
+def test_stats_endpoint_matches_contract_shape():
+    response = TestClient(app).get("/stats")
+
+    assert response.status_code == 200
+    assert set(response.json()) == {
+        "active_connections",
+        "messages_sent",
+        "messages_received",
+        "messages_per_second",
+        "bytes_sent",
+        "bytes_received",
+        "bytes_per_second",
+    }
+
+
 @pytest.mark.parametrize(
     ("url", "code", "close_code"),
     [
-        ("/ws?token=invalid&proto=json", "UNAUTHORIZED", 4401),
-        ("/ws?token=alice-token&proto=unknown", "UNKNOWN_PROTO", 4400),
+        ("/ws?token=invalid&proto=json", "UNAUTHORIZED", 1008),
+        ("/ws?token=alice-token&proto=unknown", "UNKNOWN_PROTO", 1008),
+        ("/ws?token=invalid&proto=unknown", "UNKNOWN_PROTO", 1008),
     ],
 )
 def test_handshake_errors_are_sent_before_close(url, code, close_code):
@@ -60,6 +76,26 @@ def test_malformed_frame_returns_error_and_connection_remains_usable():
         websocket.send_json(message)
         assert websocket.receive_json() == {"type": "pong"}
         assert manager.count() == 1
+
+
+def test_custom_codec_is_selected_for_the_entire_connection():
+    client = TestClient(app)
+
+    with client.websocket_connect("/ws?token=alice-token&proto=custom") as websocket:
+        websocket.send_text("C1|ping")
+        assert websocket.receive_text() == "C1|pong"
+
+
+def test_invalid_token_error_uses_negotiated_custom_codec():
+    client = TestClient(app)
+
+    with client.websocket_connect("/ws?token=invalid&proto=custom") as websocket:
+        assert websocket.receive_text() == (
+            "C1|error|code=UNAUTHORIZED|PAYLOAD=Invalid token"
+        )
+        with pytest.raises(WebSocketDisconnect) as disconnect:
+            websocket.receive_text()
+        assert disconnect.value.code == 1008
 
 
 def test_two_clients_can_be_connected_at_once():

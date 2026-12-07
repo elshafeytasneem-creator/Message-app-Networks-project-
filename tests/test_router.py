@@ -103,7 +103,11 @@ def test_offline_recipient_receives_message_in_sync_batch():
     asyncio.run(message_router.handle_message(alice_info, private_message()))
     bob_info, bob = connect("bob")
 
-    asyncio.run(message_router.handle_message(bob_info, {"type": "sync"}))
+    asyncio.run(
+        message_router.handle_message(
+            bob_info, {"type": "sync", "last_seen_seq": 0}
+        )
+    )
 
     assert alice.messages[0]["type"] == "ack"
     assert bob.messages[0]["type"] == "sync_batch"
@@ -154,7 +158,8 @@ def test_private_message_to_self_reaches_other_devices_once():
 
 
 def test_client_cannot_spoof_sender():
-    alice_info, _ = connect("alice")
+    alice_info, origin = connect("alice")
+    _, alice = connect("alice")
     _, bob = connect("bob")
 
     asyncio.run(
@@ -163,7 +168,9 @@ def test_client_cannot_spoof_sender():
         )
     )
 
-    assert bob.messages[0]["sender"] == "alice"
+    assert origin.messages[0]["code"] == "BAD_FORMAT"
+    assert alice.messages == []
+    assert bob.messages == []
 
 
 def test_group_message_fans_out_and_non_member_is_rejected():
@@ -253,3 +260,75 @@ def test_dedupe_cache_evicts_oldest_entry(monkeypatch):
     assert len(bob.messages) == 3
     assert alice.messages[-1]["seq"] == 1
     assert len(stubs._messages_by_id) == 3
+
+
+def test_duplicate_is_checked_against_store_after_cache_eviction():
+    alice_info, alice = connect("alice")
+    _, bob = connect("bob")
+    message = private_message()
+
+    asyncio.run(message_router.handle_message(alice_info, message))
+    message_router._dedupe_cache.clear()
+    asyncio.run(message_router.handle_message(alice_info, message))
+
+    assert len(alice.messages) == 2
+    assert alice.messages[0] == alice.messages[1]
+    assert len(bob.messages) == 1
+    assert len(stubs._messages_by_id) == 1
+
+
+def test_sync_batch_maps_schema_records_to_wire_shape_in_sequence_order():
+    alice_info, _ = connect("alice")
+    asyncio.run(
+        message_router.handle_message(alice_info, private_message(recipient="bob"))
+    )
+    asyncio.run(
+        message_router.handle_message(alice_info, group_message(group_id=1))
+    )
+    bob_info, bob = connect("bob")
+
+    asyncio.run(
+        message_router.handle_message(
+            bob_info, {"type": "sync", "last_seen_seq": 0}
+        )
+    )
+
+    messages = bob.messages[0]["messages"]
+    assert [message["seq"] for message in messages] == [1, 2]
+    assert messages[0]["sender"] == "alice"
+    assert messages[0]["recipient"] == "bob"
+    assert messages[1]["type"] == "group_msg"
+
+
+def test_stored_message_record_uses_schema_column_names():
+    alice_info, _ = connect("alice")
+    asyncio.run(message_router.handle_message(alice_info, private_message()))
+
+    record = next(iter(stubs._messages_by_id.values()))
+    assert tuple(record.__dataclass_fields__) == (
+        "seq",
+        "msg_id",
+        "sender_id",
+        "recipient_id",
+        "group_id",
+        "payload",
+        "created_at",
+    )
+    assert stubs.get_user_by_username("alice").password_hash.startswith("$2")
+
+
+def test_custom_codec_round_trip_and_malformed_input():
+    envelope = {
+        "type": "msg",
+        "msg_id": str(uuid.uuid4()),
+        "seq": 1,
+        "sender": "alice",
+        "recipient": "bob",
+        "payload": "hello|x=y\n",
+        "created_at": "2026-12-07T10:00:00Z",
+    }
+
+    encoded = stubs.encode_custom(envelope)
+
+    assert stubs.decode_text(encoded, "server_to_client") == envelope
+    assert stubs.decode_text("C1|ping|unknown=x", "client_to_server") == "BAD_FORMAT"
