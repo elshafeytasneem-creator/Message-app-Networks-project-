@@ -1,5 +1,6 @@
 import importlib
 from contextlib import ExitStack
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -19,6 +20,22 @@ def test_valid_connection_registers_and_disconnects():
         websocket.close()
 
     assert manager.count() == 0
+
+
+def test_token_user_connects_under_canonical_username(monkeypatch):
+    """Proves token authentication does not create case-duplicate identities."""
+    monkeypatch.setattr(
+        server_module,
+        "validate_token",
+        lambda token: (
+            SimpleNamespace(username="ALICE") if token == "alice-token" else None
+        ),
+    )
+    client = TestClient(app)
+
+    with client.websocket_connect("/ws?token=alice-token&proto=json"):
+        assert len(manager.get_connections("alice")) == 1
+        assert manager.get_connections("ALICE") == []
 
 
 def test_stub_seed_users_are_loaded_when_module_starts():

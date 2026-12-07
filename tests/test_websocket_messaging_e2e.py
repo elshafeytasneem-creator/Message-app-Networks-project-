@@ -75,6 +75,22 @@ def test_private_messages_work_in_both_directions():
         assert snapshot["bytes_sent"] > 0
 
 
+def test_private_recipient_is_resolved_and_forwarded_with_canonical_username():
+    """Proves recipient casing does not prevent delivery or leak into frames."""
+    client = TestClient(app)
+    with ExitStack() as stack:
+        alice = _connected_socket(stack, client, "alice-token")
+        bob = _connected_socket(stack, client, "bob-token")
+        msg_id = str(uuid.uuid4())
+
+        alice.send_json(_private_message(msg_id, "BOB"))
+
+        assert alice.receive_json()["type"] == "ack"
+        delivered = bob.receive_json()
+        assert delivered["msg_id"] == msg_id
+        assert delivered["recipient"] == "bob"
+
+
 def test_twenty_websocket_connections_can_send_and_receive():
     """Proves 20 simultaneous seeded-user devices can exchange traffic."""
     client = TestClient(app)
@@ -254,6 +270,23 @@ def test_group_fanout_and_nonmember_rejection_over_websockets():
             }
         )
         assert dave.receive_json()["code"] == "NOT_IN_GROUP"
+
+
+def test_group_message_to_unknown_group_returns_group_not_found():
+    """Proves an unknown group is distinct from an existing non-member group."""
+    client = TestClient(app)
+    with ExitStack() as stack:
+        alice = _connected_socket(stack, client, "alice-token")
+        alice.send_json(
+            {
+                "type": "group_msg",
+                "msg_id": str(uuid.uuid4()),
+                "group_id": 999,
+                "payload": "unknown group",
+            }
+        )
+
+        assert alice.receive_json()["code"] == "GROUP_NOT_FOUND"
 
 
 def test_two_devices_receive_forward_without_origin_echo():

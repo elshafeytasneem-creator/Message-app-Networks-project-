@@ -110,6 +110,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             await websocket.close(code=1008)
             return
 
+        username = username.lower()
         info = manager.connect(username, websocket, codec)
         pong_event = asyncio.Event()
         ping_task = asyncio.create_task(_ping_connection(websocket, info, pong_event))

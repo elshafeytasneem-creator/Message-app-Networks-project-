@@ -82,6 +82,7 @@ def register_stub_user(
     token: str | None = None,
 ) -> UserRecord:
     """Add a seeded user without exposing this helper as a module interface."""
+    username = username.lower()
     existing = _users_by_username.get(username)
     if existing is not None:
         return existing
@@ -106,6 +107,7 @@ def register_user(
 ) -> UserRecord | Literal["DUPLICATE"]:
     if not isinstance(username, str) or not username or not isinstance(password_hash, str):
         return None
+    username = username.lower()
     if username in _users_by_username:
         return "DUPLICATE"
     return register_stub_user(
@@ -138,7 +140,7 @@ def validate_token(token: str) -> UserRecord | None:
 def get_user_by_username(username: str) -> UserRecord | None:
     if not isinstance(username, str):
         return None
-    return _users_by_username.get(username)
+    return _users_by_username.get(username.lower())
 
 
 def get_user_by_id(user_id: int) -> UserRecord | None:
@@ -151,6 +153,12 @@ def get_group_members(group_id: int) -> list[int]:
     if isinstance(group_id, bool) or not isinstance(group_id, int):
         return []
     return sorted(_group_members.get(group_id, set()))
+
+
+def get_group(group_id: int) -> GroupRecord | None:
+    if isinstance(group_id, bool) or not isinstance(group_id, int):
+        return None
+    return _groups_by_id.get(group_id)
 
 
 def create_group(name: str) -> GroupRecord:

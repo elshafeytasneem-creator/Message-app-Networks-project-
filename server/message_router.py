@@ -11,6 +11,7 @@ from .connections import ConnectionInfo, manager
 from .dependencies import (
     call_maybe_async,
     get_existing_message,
+    get_group,
     get_group_members,
     get_messages_after,
     get_user_by_id,
@@ -154,7 +155,13 @@ async def _handle_private_message(
         await reply(info, {"type": "ack", "msg_id": msg_id, "seq": seq})
         return
 
-    if not isinstance(recipient_id, int) or isinstance(recipient_id, bool):
+    recipient_name = _record_value(recipient, "username")
+    if (
+        not isinstance(recipient_id, int)
+        or isinstance(recipient_id, bool)
+        or not isinstance(recipient_name, str)
+        or not recipient_name
+    ):
         await reply(info, error("UNKNOWN_USER", "Recipient does not exist"))
         return
 
@@ -181,15 +188,15 @@ async def _handle_private_message(
         "msg_id": msg_id,
         "seq": seq,
         "sender": info.username,
-        "recipient": message["recipient"],
+        "recipient": recipient_name,
         "payload": message["payload"],
         "created_at": created_at,
     }
-    if message["recipient"] == info.username:
+    if recipient_name == info.username:
         await _deliver_to_other_connections(info, outgoing)
     else:
         await manager.send_to_user(
-            message["recipient"], outgoing, message_count=1
+            recipient_name, outgoing, message_count=1
         )
         await _deliver_to_other_connections(info, outgoing)
 
@@ -223,6 +230,11 @@ async def _handle_group_message(
         seq = _result_seq(existing)
         _cache_seq(msg_id, seq)
         await reply(info, {"type": "ack", "msg_id": msg_id, "seq": seq})
+        return
+
+    group = await call_maybe_async(get_group, group_id)
+    if group is None:
+        await reply(info, error("GROUP_NOT_FOUND", "Group does not exist"))
         return
 
     member_ids = await call_maybe_async(get_group_members, group_id)

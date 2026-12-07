@@ -2,8 +2,9 @@
 
 ## Authentication
 - Register and login return `{ "token": "<random-token>", "username": "<username>" }`.
-- Passwords are hashed with bcrypt; plaintext passwords are never stored.
-- The token is a random string stored in the `users` table.
+- Usernames are ASCII, 3-32 characters, and contain only lowercase letters, digits, `_`, `.`, or `-`. Registration and login normalize the supplied username to lowercase before validation and lookup. Store the normalized username; whenever a response includes a username, return this canonical lowercase form.
+- Passwords are 4-72 bytes when UTF-8 encoded. Reject values outside this range; never truncate them. The API accepts the plaintext password over the request and passes it only to the authentication/database layer for verification. Registration stores a bcrypt hash; login verifies the candidate against the stored hash with bcrypt. Plaintext passwords are never stored or logged.
+- A random bearer token is generated at registration and stored per user in `users.token`. Successful logins reuse that user's existing token; simultaneous devices may use it to open separate connections. There is no per-device session or logout/revocation endpoint in this contract. Clearing a client's copy does not revoke the token; token revocation requires an administrative/database action.
 - Send bearer-style token as `Authorization: Bearer <token>` for protected REST endpoints.
 - WebSocket authentication uses `?token=<token>`.
 
@@ -11,35 +12,43 @@
 
 | Method | Path | Auth | Request body | Success | Error responses |
 |---|---|---|---|---|---|
-| `POST` | `/api/register` | No | `{ "username":"<string>", "password":"<string>" }` | `200 {"token":"<token>","username":"<username>"}` | `400 BAD_FORMAT`, `409 DUPLICATE` |
-| `POST` | `/api/login` | No | `{ "username":"<string>", "password":"<string>" }` | `200 {"token":"<token>","username":"<username>"}` | `400 BAD_FORMAT`, `401 UNAUTHORIZED`, `404 UNKNOWN_USER` |
+| `POST` | `/api/register` | No | `{ "username":"<string>", "password":"<string>" }` | `200 {"token":"<token>","username":"<canonical-lowercase-username>"}` | `400 BAD_FORMAT`, `409 DUPLICATE` |
+| `POST` | `/api/login` | No | `{ "username":"<string>", "password":"<string>" }` | `200 {"token":"<token>","username":"<canonical-lowercase-username>"}` | `400 BAD_FORMAT`, `401 UNAUTHORIZED` |
 | `GET` | `/api/history?with=<user>` | Bearer token | None | `200 [{"seq":42,"msg_id":"<uuid>","sender":"alice","recipient":"bob","payload":"Hello","created_at":"<timestamp>"}]` | `400 BAD_FORMAT`, `401 UNAUTHORIZED`, `404 UNKNOWN_USER` |
 | `GET` | `/api/users` | Bearer token | None | `200 [{"id":1,"username":"alice"}]` | `401 UNAUTHORIZED` |
-| `GET` | `/api/groups` | Bearer token | None | `200 [{"id":3,"name":"Team"}]` | `401 UNAUTHORIZED` |
-| `POST` | `/api/groups` | Bearer token | `{ "name":"<string>" }` | `201 {"id":3,"name":"Team"}` | `400 BAD_FORMAT`, `401 UNAUTHORIZED` |
-| `POST` | `/api/groups/{id}/join` | Bearer token | None | `200 {"id":3,"name":"Team","joined":true}` | `400 BAD_FORMAT`, `401 UNAUTHORIZED`, `404 NOT_IN_GROUP` |
+| `GET` | `/api/groups` | Bearer token | None | `200 [{"id":3,"name":"Team","member":true}]` | `401 UNAUTHORIZED` |
+| `POST` | `/api/groups` | Bearer token | `{ "name":"<string>" }` | `201 {"id":3,"name":"Team","member":true}` | `400 BAD_FORMAT`, `401 UNAUTHORIZED` |
+| `POST` | `/api/groups/{id}/join` | Bearer token | None | `200 {"id":3,"name":"Team","member":true}` | `400 BAD_FORMAT`, `401 UNAUTHORIZED`, `404 GROUP_NOT_FOUND` |
+| `GET` | `/api/groups/{id}/history` | Bearer token | None | `200 [{"seq":42,"msg_id":"<uuid>","sender":"alice","group_id":3,"payload":"Hello","created_at":"<timestamp>"}]` | `400 BAD_FORMAT`, `401 UNAUTHORIZED`, `403 NOT_IN_GROUP`, `404 GROUP_NOT_FOUND` |
 | `GET` | `/stats` | No | None | `200 {"active_connections":<integer>,"messages_sent":<integer>,"messages_received":<integer>,"messages_per_second":<number>,"bytes_sent":<integer>,"bytes_received":<integer>,"bytes_per_second":<number>}` | None |
 | `GET` | `/` | No | None | `200 text/html` serving `client/index.html` | `404` if the client file is missing |
 
 ### Error Response Format
 - REST errors use JSON: `{"type":"error","code":"<code>","detail":"<detail>"}`.
 - WebSocket errors use the negotiated codec to express the same fields.
+- HTTP status mappings below apply to REST responses. WebSocket errors carry the listed code without an HTTP status.
+- Failed login returns the same `401 UNAUTHORIZED` for an unknown username and an incorrect password.
+- `GET /api/groups` lists all groups visible to the authenticated user, including groups they have not joined. `member` is a boolean for that user; clients must use it to choose between joining and opening a group.
+- Creating a group automatically makes its creator a member. Joining an existing group is idempotent and returns `member: true`, including when the user was already a member.
+- Group history is available only to members. A nonexistent group returns `404 GROUP_NOT_FOUND`; an existing group the caller has not joined returns `403 NOT_IN_GROUP`.
+- WebSocket private-message recipient names are resolved case-insensitively; the server routes to and returns the canonical username. For a group message, return `GROUP_NOT_FOUND` for a nonexistent group and `NOT_IN_GROUP` when the sender is not a member.
 
 | Code | Meaning |
 |---|---|
 | `BAD_FORMAT` | Invalid JSON/body/field/query value or malformed WebSocket frame |
 | `UNAUTHORIZED` | Missing or invalid token/password |
 | `UNKNOWN_USER` | Named user does not exist |
-| `NOT_IN_GROUP` | Sender is not a member of the target group |
+| `GROUP_NOT_FOUND` | The requested group does not exist |
+| `NOT_IN_GROUP` | The authenticated user is not a member of the existing group |
 | `UNKNOWN_PROTO` | WebSocket `proto` value is not `json` or `custom` |
-| `DUPLICATE` | `msg_id` already exists; ACK is resubmitted without storage or forwarding |
+| `DUPLICATE` | Registration username already exists |
 
 | Status | Codes |
 |---|---|
-| `400` | `BAD_FORMAT`, `UNKNOWN_PROTO` |
+| `400` | `BAD_FORMAT` |
 | `401` | `UNAUTHORIZED` |
 | `403` | `NOT_IN_GROUP` |
-| `404` | `UNKNOWN_USER` |
+| `404` | `UNKNOWN_USER`, `GROUP_NOT_FOUND` |
 | `409` | `DUPLICATE` |
 | `500` | Database or unexpected server failure |
 
@@ -49,7 +58,7 @@
 3. The client opens `ws://<host>:8000/ws?token=<token>&proto=json|custom`.
 4. The server validates `proto`; unknown `proto` sends an error and closes code `1008`.
 5. The server validates the token; invalid/missing token sends an error and closes code `1008`.
-6. The server adds one active connection for this user.
+6. The server adds an active connection for this user. A user may have multiple simultaneous connections (for example, on multiple devices); each is tracked separately and receives applicable fan-out.
 7. The client immediately sends `sync` with stored `last_seen_seq`, or `0` for a new client.
 8. The server replies `sync_batch` with all sent, received, and member-group messages whose `seq` is greater than `last_seen_seq`, ordered by `seq`.
 9. The client sends `msg` or `group_msg`, including a client-generated UUID `msg_id`.
@@ -66,7 +75,7 @@
 - `seq` is assigned only by SQLite at insert time.
 - The database `msg_id` UNIQUE constraint is the final dedupe defence.
 - The server checks the DB first for a retransmission.
-- A retransmission receives the existing ACK and is not inserted or forwarded.
+- A retransmission receives the existing ACK and is not inserted or forwarded; it does not produce a `DUPLICATE` error.
 - The client must not treat a resend as a new message.
 - ACK is not a duplicate payload and contains only `msg_id` and `seq`.
 - Missing ACK causes client resend after 3 seconds.
@@ -86,16 +95,19 @@
 
 | Caller | Callee/module | Function | Parameters | Return |
 |---|---|---|---|---|
-| M4 `api_routes.py` | M4 database | `register_user(username, password_hash)` | `username: str`, `password_hash: str` | `UserRecord` or `DUPLICATE` |
-| M4 `api_routes.py` | M4 database | `verify_login(username, password_hash_candidate)` | `username: str`, `password_hash_candidate: str` | `UserRecord \| None` |
+| M4 `api_routes.py` | M4 database | `register_user(username, password_hash)` | `username: str`, `password_hash: str` | `UserRecord` or `DUPLICATE`; stores the canonical lowercase username |
+| M4 `api_routes.py` | M4 database | `verify_login(username, password_candidate)` | `username: str`, `password_candidate: str` | `UserRecord \| None`; verifies with bcrypt and returns the canonical lowercase username |
 | M1 server/router | M4 database | `validate_token(token)` | `token: str` | `UserRecord \| None` |
 | M1 ACK/router | M4 database | `store_message(msg_id, sender_id, recipient_id, group_id, payload, created_at)` | `msg_id: str`, `sender_id: int`, `recipient_id: int \| None`, `group_id: int \| None`, `payload: str`, `created_at: str` | `MessageRecord \| ExistingRecord` |
 | M1 sync | M4 database | `get_messages_after(user_id, last_seen_seq)` | `user_id: int`, `last_seen_seq: int` | `list[MessageRecord]` |
 | M2/M1 history | M4 database | `get_history(user_id, with_username)` | `user_id: int`, `with_username: str` | `list[MessageRecord]` |
-| M4 `api_routes.py` | M4 database | `create_group(name)` | `name: str` | `GroupRecord` |
+| M4 `api_routes.py` | M4 database | `create_group(name, creator_user_id)` | `name: str`, `creator_user_id: int` | `GroupRecord`; atomically makes the creator a member |
 | M4 `api_routes.py` | M4 database | `join_group(group_id, user_id)` | `group_id: int`, `user_id: int` | `bool` |
+| M4 `api_routes.py` | M4 database | `list_groups_for_user(user_id)` | `user_id: int` | `list[GroupListingRecord]` with `id`, `name`, and `member` |
+| M4 REST/M1 router | M4 database | `get_group(group_id)` | `group_id: int` | `GroupRecord \| None` |
+| M4 `api_routes.py` | M4 database | `get_group_history(user_id, group_id)` | `user_id: int`, `group_id: int` | `list[MessageRecord]`, `GROUP_NOT_FOUND`, or `NOT_IN_GROUP`; enforces membership |
 | M1 router | M4 database | `get_group_members(group_id)` | `group_id: int` | `list[int]` |
-| M1 router | M4 database | `get_user_by_username(username)` | `username: str` | `UserRecord \| None` |
+| M1 router | M4 database | `get_user_by_username(username)` | `username: str` | `UserRecord \| None`; performs canonical lowercase lookup |
 | M1 stats integration | M4 `stats.py` | `snapshot()` | None | `dict` |
 | M4 dashboard | M1 server | `GET /stats` | HTTP request | `StatsSnapshot` JSON |
 | M3 Python codec | M1 router | `decode_text(frame, direction)` | `frame: str`, `direction: str` | `dict` or `BAD_FORMAT` |

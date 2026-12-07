@@ -16,6 +16,7 @@ from .stubs import (
     encode_json,
     # NOT IN CONTRACT, resolve at integration: database-first dedupe lookup.
     get_existing_message,
+    get_group,
     get_group_members,
     get_history,
     get_messages_after,
@@ -32,7 +33,7 @@ from .stubs import (
 # Phase 2 replacements, using the modules named in api_contract.md:
 # from database import (register_user, verify_login, validate_token, store_message,
 #                       get_messages_after, get_history, create_group, join_group,
-#                       get_group_members, get_user_by_username)
+#                       get_group, get_group_members, get_user_by_username)
 # from protocols import decode_text, encode_json, encode_custom  # M3 Python codec
 # from server.stats import record_received, record_sent, snapshot  # M4 stats.py
 
