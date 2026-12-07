@@ -29,21 +29,6 @@ class FakeCodec:
         return json.dumps(message)
 
 
-@pytest.fixture(autouse=True)
-def reset_router_state():
-    for username in manager.online_users():
-        for info in manager.get_connections(username):
-            manager.disconnect(info.websocket)
-    stubs.reset_stub_data()
-    message_router._dedupe_cache.clear()
-    yield
-    for username in manager.online_users():
-        for info in manager.get_connections(username):
-            manager.disconnect(info.websocket)
-    stubs.reset_stub_data()
-    message_router._dedupe_cache.clear()
-
-
 def connect(username, socket=None):
     socket = socket or FakeSocket()
     info = manager.connect(username, socket, FakeCodec())
@@ -73,6 +58,7 @@ def group_message(group_id=1, **fields):
 
 
 def test_private_delivery_sends_ack_before_delivering():
+    """Proves ACK follows storage and private forwarding reaches the recipient."""
     alice_info, alice = connect("alice")
     _, bob = connect("bob")
 
@@ -85,6 +71,7 @@ def test_private_delivery_sends_ack_before_delivering():
 
 
 def test_duplicate_message_resends_ack_without_storing_or_forwarding():
+    """Proves sequential duplicates get identical ACKs without a second delivery."""
     alice_info, alice = connect("alice")
     _, bob = connect("bob")
     message = private_message()
@@ -99,6 +86,7 @@ def test_duplicate_message_resends_ack_without_storing_or_forwarding():
 
 
 def test_offline_recipient_receives_message_in_sync_batch():
+    """Proves offline private messages are available through sync."""
     alice_info, alice = connect("alice")
     asyncio.run(message_router.handle_message(alice_info, private_message()))
     bob_info, bob = connect("bob")
@@ -116,6 +104,7 @@ def test_offline_recipient_receives_message_in_sync_batch():
 
 
 def test_sync_returns_only_messages_after_latest_sequence():
+    """Proves sync filters records at or below last_seen_seq."""
     alice_info, _ = connect("alice")
     for _ in range(3):
         asyncio.run(message_router.handle_message(alice_info, private_message()))
@@ -132,6 +121,7 @@ def test_sync_returns_only_messages_after_latest_sequence():
 
 
 def test_private_message_is_forwarded_to_other_sender_devices():
+    """Proves other sender devices receive a private message, not its origin."""
     alice_info, origin = connect("alice")
     _, other_device = connect("alice")
     _, bob = connect("bob")
@@ -144,6 +134,7 @@ def test_private_message_is_forwarded_to_other_sender_devices():
 
 
 def test_private_message_to_self_reaches_other_devices_once():
+    """Proves a self-message reaches each other device only once."""
     alice_info, origin = connect("alice")
     _, other_device = connect("alice")
 
@@ -157,9 +148,9 @@ def test_private_message_to_self_reaches_other_devices_once():
     assert [message["type"] for message in other_device.messages] == ["msg"]
 
 
-def test_client_cannot_spoof_sender():
+def test_client_spoofed_sender_is_replaced_with_connection_identity():
+    """Proves the authenticated connection supplies the forwarded sender."""
     alice_info, origin = connect("alice")
-    _, alice = connect("alice")
     _, bob = connect("bob")
 
     asyncio.run(
@@ -168,12 +159,12 @@ def test_client_cannot_spoof_sender():
         )
     )
 
-    assert origin.messages[0]["code"] == "BAD_FORMAT"
-    assert alice.messages == []
-    assert bob.messages == []
+    assert origin.messages[0]["type"] == "ack"
+    assert bob.messages[0]["sender"] == "alice"
 
 
 def test_group_message_fans_out_and_non_member_is_rejected():
+    """Proves group members receive messages and a non-member is rejected."""
     alice_info, alice = connect("alice")
     _, bob = connect("bob")
     _, carol = connect("carol")
@@ -190,6 +181,7 @@ def test_group_message_fans_out_and_non_member_is_rejected():
 
 
 def test_failed_recipient_socket_does_not_block_other_deliveries():
+    """Proves one failing recipient socket does not block successful sockets."""
     alice_info, _ = connect("alice")
     _, alice_other = connect("alice")
     _, failing_bob = connect("bob", FakeSocket(fail=True))
@@ -213,6 +205,7 @@ def test_failed_recipient_socket_does_not_block_other_deliveries():
     ],
 )
 def test_bad_input_returns_bad_format_only_to_sender(message):
+    """Proves malformed router inputs return BAD_FORMAT only to their sender."""
     alice_info, alice = connect("alice")
     _, another_alice = connect("alice")
 
@@ -223,6 +216,7 @@ def test_bad_input_returns_bad_format_only_to_sender(message):
 
 
 def test_unknown_recipient_returns_unknown_user():
+    """Proves an unknown private recipient is rejected."""
     alice_info, alice = connect("alice")
 
     asyncio.run(
@@ -235,6 +229,7 @@ def test_unknown_recipient_returns_unknown_user():
 
 
 def test_ping_receives_pong():
+    """Proves the router answers a keepalive ping."""
     alice_info, alice = connect("alice")
 
     asyncio.run(message_router.handle_message(alice_info, {"type": "ping"}))
@@ -243,6 +238,7 @@ def test_ping_receives_pong():
 
 
 def test_dedupe_cache_evicts_oldest_entry(monkeypatch):
+    """Proves the bounded duplicate cache evicts its oldest key."""
     monkeypatch.setattr(message_router.config, "DEDUPE_CACHE_SIZE", 2)
     alice_info, alice = connect("alice")
     _, bob = connect("bob")
@@ -263,6 +259,7 @@ def test_dedupe_cache_evicts_oldest_entry(monkeypatch):
 
 
 def test_duplicate_is_checked_against_store_after_cache_eviction():
+    """Proves storage still deduplicates after the in-memory cache evicts an ID."""
     alice_info, alice = connect("alice")
     _, bob = connect("bob")
     message = private_message()
@@ -278,6 +275,7 @@ def test_duplicate_is_checked_against_store_after_cache_eviction():
 
 
 def test_sync_batch_maps_schema_records_to_wire_shape_in_sequence_order():
+    """Proves sync maps schema records to ordered protocol message envelopes."""
     alice_info, _ = connect("alice")
     asyncio.run(
         message_router.handle_message(alice_info, private_message(recipient="bob"))
@@ -301,6 +299,7 @@ def test_sync_batch_maps_schema_records_to_wire_shape_in_sequence_order():
 
 
 def test_stored_message_record_uses_schema_column_names():
+    """Proves stored message fields match the database schema."""
     alice_info, _ = connect("alice")
     asyncio.run(message_router.handle_message(alice_info, private_message()))
 
@@ -318,6 +317,7 @@ def test_stored_message_record_uses_schema_column_names():
 
 
 def test_custom_codec_round_trip_and_malformed_input():
+    """Proves custom frames round-trip and malformed fields return BAD_FORMAT."""
     envelope = {
         "type": "msg",
         "msg_id": str(uuid.uuid4()),

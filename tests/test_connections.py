@@ -29,6 +29,7 @@ class FakeCodec:
 
 
 def test_connect_count_online_users_and_multi_device():
+    """Proves each active device is counted independently."""
     manager = ConnectionManager()
     first = FakeSocket()
     second = FakeSocket()
@@ -45,6 +46,7 @@ def test_connect_count_online_users_and_multi_device():
 
 
 def test_partial_disconnect_keeps_user_online():
+    """Proves disconnecting one device leaves the user's other device online."""
     manager = ConnectionManager()
     first = FakeSocket()
     second = FakeSocket()
@@ -59,6 +61,7 @@ def test_partial_disconnect_keeps_user_online():
 
 
 def test_full_disconnect_cleans_up_user_entry():
+    """Proves disconnecting the last device removes the user from the manager."""
     manager = ConnectionManager()
     socket = FakeSocket()
     manager.connect("alice", socket, FakeCodec("a"))
@@ -71,6 +74,7 @@ def test_full_disconnect_cleans_up_user_entry():
 
 
 def test_double_disconnect_is_idempotent():
+    """Proves repeated cleanup leaves connection state empty."""
     manager = ConnectionManager()
     socket = FakeSocket()
     manager.connect("alice", socket, FakeCodec("a"))
@@ -83,6 +87,7 @@ def test_double_disconnect_is_idempotent():
 
 
 def test_send_to_multi_device_user_sends_to_every_socket():
+    """Proves manager delivery reaches every device for one user."""
     manager = ConnectionManager()
     first = FakeSocket()
     second = FakeSocket()
@@ -97,6 +102,7 @@ def test_send_to_multi_device_user_sends_to_every_socket():
 
 
 def test_failing_socket_is_removed_without_affecting_other_sockets():
+    """Proves a failed socket does not block another recipient device."""
     manager = ConnectionManager()
     failing = FakeSocket(fail=True)
     working = FakeSocket()
@@ -112,12 +118,14 @@ def test_failing_socket_is_removed_without_affecting_other_sockets():
 
 
 def test_send_to_offline_user_returns_zero():
+    """Proves sending to an offline user has no successful deliveries."""
     manager = ConnectionManager()
 
     assert asyncio.run(manager.send_to_user("alice", {"type": "ping"})) == 0
 
 
 def test_each_connection_uses_its_own_codec():
+    """Proves multi-device sends use each socket's negotiated codec."""
     manager = ConnectionManager()
     first_socket = FakeSocket()
     second_socket = FakeSocket()
@@ -136,6 +144,7 @@ def test_each_connection_uses_its_own_codec():
 
 
 def test_send_accepts_contract_encoder_function():
+    """Proves a function-based contract encoder is supported."""
     manager = ConnectionManager()
     socket = FakeSocket()
 

@@ -27,24 +27,8 @@ class FakeCodec:
         return json.dumps(message, separators=(",", ":"), ensure_ascii=False)
 
 
-@pytest.fixture(autouse=True)
-def reset_stats_state():
-    for username in manager.online_users():
-        for info in manager.get_connections(username):
-            manager.disconnect(info.websocket)
-    stats._reset_for_tests()
-    stubs.reset_stub_data()
-    message_router._dedupe_cache.clear()
-    yield
-    for username in manager.online_users():
-        for info in manager.get_connections(username):
-            manager.disconnect(info.websocket)
-    stats._reset_for_tests()
-    stubs.reset_stub_data()
-    message_router._dedupe_cache.clear()
-
-
 def test_snapshot_starts_empty_with_contract_fields():
+    """Proves an empty process returns the complete stats snapshot."""
     assert stats.snapshot() == {
         "active_connections": 0,
         "messages_sent": 0,
@@ -57,6 +41,7 @@ def test_snapshot_starts_empty_with_contract_fields():
 
 
 def test_snapshot_uses_live_connection_manager_count():
+    """Proves active connection stats use the connection manager."""
     socket = FakeSocket()
     manager.connect("alice", socket, FakeCodec())
 
@@ -64,6 +49,7 @@ def test_snapshot_uses_live_connection_manager_count():
 
 
 def test_rates_decay_after_the_recent_window(monkeypatch):
+    """Proves rates use a recent window while cumulative totals remain."""
     now = [100.0]
     monkeypatch.setattr(stats.time, "monotonic", lambda: now[0])
     stats.record_sent(byte_count=40, message_count=2)
@@ -84,6 +70,7 @@ def test_rates_decay_after_the_recent_window(monkeypatch):
 
 
 def test_shared_send_counts_utf8_bytes_only_after_success():
+    """Proves successful encoded sends count actual UTF-8 bytes."""
     connection_manager = ConnectionManager()
     socket = FakeSocket()
     asyncio.run(
@@ -97,6 +84,7 @@ def test_shared_send_counts_utf8_bytes_only_after_success():
 
 
 def test_failed_send_is_not_counted():
+    """Proves failed socket writes do not affect sent counters."""
     connection_manager = ConnectionManager()
     socket = FakeSocket(fail=True)
     connection_manager.connect("bob", socket, FakeCodec())
@@ -110,6 +98,7 @@ def test_failed_send_is_not_counted():
 
 
 def test_hook_failure_does_not_break_delivery(monkeypatch):
+    """Proves a failing stats hook cannot break a successful socket write."""
     def broken_hook(byte_count, message_count=0):
         raise RuntimeError("stats unavailable")
 
@@ -122,6 +111,7 @@ def test_hook_failure_does_not_break_delivery(monkeypatch):
 
 
 def test_router_counts_only_newly_accepted_messages_and_encoded_sends():
+    """Proves duplicates add bytes but not new message counts or deliveries."""
     alice = FakeSocket()
     bob = FakeSocket()
     alice_info = manager.connect("alice", alice, FakeCodec())
@@ -149,6 +139,7 @@ def test_router_counts_only_newly_accepted_messages_and_encoded_sends():
 
 
 def test_endpoint_counts_received_frame_bytes():
+    """Proves the endpoint records received UTF-8 WebSocket frame bytes."""
     client = TestClient(app)
     frame = '{"type":"ping"}'
 

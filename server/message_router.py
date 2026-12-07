@@ -127,8 +127,9 @@ async def _handle_private_message(
     info: ConnectionInfo, message: dict[str, Any]
 ) -> None:
     required = {"type", "msg_id", "recipient", "payload"}
+    allowed = required | {"sender"}
     if (
-        not _has_fields(message, required, required)
+        not _has_fields(message, required, allowed)
         or not _valid_msg_id(message.get("msg_id"))
         or not isinstance(message.get("recipient"), str)
         or not message["recipient"]
@@ -137,6 +138,7 @@ async def _handle_private_message(
         await reply(info, error("BAD_FORMAT", "Invalid private message fields"))
         return
 
+    message["sender"] = info.username
     sender_id = await _sender_id(info)
     recipient = await call_maybe_async(get_user_by_username, message["recipient"])
     recipient_id = _record_value(recipient, "id")
@@ -196,9 +198,10 @@ async def _handle_group_message(
     info: ConnectionInfo, message: dict[str, Any]
 ) -> None:
     required = {"type", "msg_id", "group_id", "payload"}
+    allowed = required | {"sender"}
     group_id = message.get("group_id")
     if (
-        not _has_fields(message, required, required)
+        not _has_fields(message, required, allowed)
         or not _valid_msg_id(message.get("msg_id"))
         or isinstance(group_id, bool)
         or not isinstance(group_id, int)
@@ -208,6 +211,7 @@ async def _handle_group_message(
         await reply(info, error("BAD_FORMAT", "Invalid group message fields"))
         return
 
+    message["sender"] = info.username
     sender_id = await _sender_id(info)
     if sender_id is None:
         await reply(info, error("UNAUTHORIZED", "Sender is not a known user"))

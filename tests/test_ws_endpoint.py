@@ -10,18 +10,8 @@ from server.connections import manager
 from server.server import app
 
 
-@pytest.fixture(autouse=True)
-def reset_manager():
-    for username in manager.online_users():
-        for info in manager.get_connections(username):
-            manager.disconnect(info.websocket)
-    yield
-    for username in manager.online_users():
-        for info in manager.get_connections(username):
-            manager.disconnect(info.websocket)
-
-
 def test_valid_connection_registers_and_disconnects():
+    """Proves an authenticated WebSocket is registered and cleaned up."""
     client = TestClient(app)
 
     with client.websocket_connect("/ws?token=alice-token&proto=json") as websocket:
@@ -32,6 +22,7 @@ def test_valid_connection_registers_and_disconnects():
 
 
 def test_stub_seed_users_are_loaded_when_module_starts():
+    """Proves stub authentication tokens are seeded during module initialization."""
     importlib.reload(stubs)
 
     assert stubs.validate_token("alice-token").username == "alice"
@@ -39,6 +30,7 @@ def test_stub_seed_users_are_loaded_when_module_starts():
 
 
 def test_stats_endpoint_matches_contract_shape(monkeypatch):
+    """Proves the stats route returns only contract fields, even after extension."""
     monkeypatch.setattr(
         server_module,
         "snapshot",
@@ -76,6 +68,7 @@ def test_stats_endpoint_matches_contract_shape(monkeypatch):
     ],
 )
 def test_handshake_errors_are_sent_before_close(url, code, close_code):
+    """Proves handshake errors use the expected response and close code."""
     client = TestClient(app)
 
     with client.websocket_connect(url) as websocket:
@@ -88,6 +81,7 @@ def test_handshake_errors_are_sent_before_close(url, code, close_code):
 
 
 def test_malformed_frame_returns_error_and_connection_remains_usable():
+    """Proves malformed JSON returns an error without closing the socket."""
     client = TestClient(app)
 
     with client.websocket_connect("/ws?token=alice-token&proto=json") as websocket:
@@ -101,6 +95,7 @@ def test_malformed_frame_returns_error_and_connection_remains_usable():
 
 
 def test_custom_codec_is_selected_for_the_entire_connection():
+    """Proves a custom-codec WebSocket can ping and receive a custom pong."""
     client = TestClient(app)
 
     with client.websocket_connect("/ws?token=alice-token&proto=custom") as websocket:
@@ -109,6 +104,7 @@ def test_custom_codec_is_selected_for_the_entire_connection():
 
 
 def test_invalid_token_error_uses_negotiated_custom_codec():
+    """Proves invalid-token errors use the negotiated codec and close code."""
     client = TestClient(app)
 
     with client.websocket_connect("/ws?token=invalid&proto=custom") as websocket:
@@ -121,6 +117,7 @@ def test_invalid_token_error_uses_negotiated_custom_codec():
 
 
 def test_two_clients_can_be_connected_at_once():
+    """Proves two endpoint clients can coexist and disconnect independently."""
     client = TestClient(app)
 
     with ExitStack() as stack:
@@ -142,6 +139,7 @@ def test_two_clients_can_be_connected_at_once():
 
 
 def test_ping_timeout_disconnects_silent_client(monkeypatch):
+    """Proves a silent endpoint client times out and is removed."""
     monkeypatch.setattr(config, "PING_INTERVAL", 0.01)
     monkeypatch.setattr(config, "PONG_TIMEOUT", 0.02)
     client = TestClient(app)
