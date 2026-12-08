@@ -1,7 +1,14 @@
+import sys
+from pathlib import Path
+
 import pytest
 
 from server import message_router, stats, stubs
 from server.connections import manager
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 
 @pytest.fixture(autouse=True)
@@ -19,3 +26,16 @@ def reset_server_state():
     message_router._dedupe_cache.clear()
     stubs.reset_stub_data()
     stats._reset_for_tests()
+
+
+@pytest.fixture
+def db(tmp_path, monkeypatch):
+    """Fresh database file per test; bcrypt cost lowered so tests stay fast."""
+    import database
+    from database import authentication
+
+    monkeypatch.setattr(authentication, "BCRYPT_ROUNDS", 4)
+    database.configure(str(tmp_path / "test.db"))
+    database.init_db()
+    yield database
+    database.configure(None)
