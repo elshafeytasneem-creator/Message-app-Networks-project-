@@ -152,8 +152,10 @@ C1|error|code=BAD_FORMAT|PAYLOAD=Missing\|msg_id
 - `group_id`, `recipient`, `sender`, and `created_at` must satisfy the message direction/type rules.
 - Private messages require `recipient`; group messages require `group_id`.
 - A private message must not include `group_id`, and a group message must not include `recipient`.
+- Private-message recipient names are resolved case-insensitively and server responses use the canonical lowercase username.
+- A group message for a nonexistent group receives `GROUP_NOT_FOUND`; a sender who is not a member receives `NOT_IN_GROUP`.
 - `sync.messages` must be in strictly increasing `seq` order.
-- Server sends `DUPLICATE` only as an informational `error` response and never stores or forwards the original message again.
+- A repeated `msg_id` receives the original ACK and is not stored or forwarded again; it does not produce a WebSocket `DUPLICATE` error.
 
 ## ACK and Sync
 - ACK fields: Protocol A `{"type":"ack","msg_id":"<uuid>","seq":<integer>}` or Protocol B `C1|ack|msg_id=<uuid>|seq=<integer>`.
