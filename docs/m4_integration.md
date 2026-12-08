@@ -1,72 +1,68 @@
-# M4 integration notes (for M1, M2, M3)
+# M4 integration notes
 
-Everything below is already implemented and unit-tested (`python -m pytest tests`).
+The application entry point is `python -m server.server`. The server mounts the
+REST router without a prefix because its route paths already include `/api`;
+the router is included before the final static-file mount. It owns the single
+`/stats` and `/dashboard` routes.
 
-## M1: wiring into `server/main.py`
-```python
-from server.api_routes import router      # REST + /stats + /dashboard
-from server import stats                  # metrics hooks
-import database as db                     # DB functions
+## Database and authentication
 
-app.include_router(router)                # no other setup; schema is created on first use
-```
+The WebSocket layer uses the real modules:
 
-### Database functions you call (all in `database`)
-| Need | Call | Returns |
+| Need | Function | Returns |
 |---|---|---|
-| WebSocket `?token=` check | `db.validate_token(token)` | `UserRecord(id, username, token)` or `None` |
-| Resolve `recipient` name | `db.get_user_by_username(name)` | `UserRecord` or `None` |
-| Group membership check | `db.is_member(group_id, user_id)` | `bool` |
-| Group fan-out targets | `db.get_group_members(group_id)` | `list[int]` user ids |
-| Store a message | `db.store_message(msg_id, sender_id, recipient_id, group_id, payload, created_at=None)` | `MessageRecord`, or `ExistingRecord` if `msg_id` was already stored |
-| Offline sync | `db.get_messages_after(user_id, last_seen_seq)` | `list[MessageRecord]`, ascending `seq` |
+| Validate `?token=` | `database.database.validate_token(token)` | `UserRecord` or `None` |
+| Resolve a user | `database.database.get_user_by_username(username)` | `UserRecord` or `None` |
+| Resolve an ID | `database.database.get_user_by_id(user_id)` | `UserRecord` or `None` |
+| Resolve a group | `database.groups.get_group(group_id)` | `GroupRecord` or `None` |
+| Get group fan-out targets | `database.groups.get_group_members(group_id)` | `list[int]` |
+| Store a message | `database.message_history.store_message(...)` | `MessageRecord` or `ExistingRecord` |
+| Find an existing ID | `database.message_history.get_message_by_msg_id(msg_id)` | `MessageRecord` or `None` |
+| Offline sync | `database.message_history.get_messages_after(user_id, seq, limit)` | ascending `list[MessageRecord]` |
 
-* `store_message`: exactly one of `recipient_id` / `group_id` must be set. For a duplicate,
-  **resend the ACK with `rec.seq`; do not forward again**. Also compare `rec.sender_id` with the
-  sender, so someone cannot replay another user's `msg_id`.
-* `rec.to_envelope()` gives the server-to-client dict exactly as in `docs/protocol_spec.md`
-  (`msg` or `group_msg`). Pass it to M3's `encode_json` / `encode_custom`; for `sync_batch`,
-  use `[r.to_envelope() for r in records]`.
-* DB calls are blocking. Inside `async` code use `await run_in_threadpool(db.store_message, ...)`.
+These database functions are synchronous. The WebSocket seam uses
+`server.dependencies.call_maybe_async`, which runs synchronous functions in a
+worker thread and awaits asynchronous functions directly. REST handlers also
+use FastAPI's thread pool for blocking calls.
 
-### Stats hooks
-```python
-stats.on_connect(proto)               # after the socket is accepted and authenticated ("json" / "custom")
-stats.on_disconnect(proto)            # in the handler's `finally`
-stats.on_receive(len(frame.encode())) # every inbound frame
-stats.on_send(len(frame.encode()))    # every outbound frame (group fan-out: once per recipient)
-```
+The server takes the sender identity only from the authenticated connection.
+It lowercases private recipient names before lookup, checks that a repeated
+`msg_id` belongs to the same sender and target, and rejects a conflicting ID
+with `BAD_FORMAT`. A valid retry gets the original ACK and is not stored or
+forwarded again.
 
-### Persistence off (for the comparison)
-`CHAT_DB_PATH=:memory:` before starting uvicorn runs the identical code against RAM.
-Otherwise `DB_PATH` from `server/config.py` is used (override: `CHAT_DB_PATH=somefile.db`).
+`get_messages_after` accepts an optional SQL limit. The server requests 201
+records, sends at most 200, and further shrinks a batch when needed to fit the
+selected codec's 32,768-byte frame limit. `has_more` is set whenever more
+records remain, including when a page is shortened by the frame limit. The
+client continues from the highest sequence in that batch until `has_more` is
+false.
 
-## M2: REST calls
-| Call | Notes |
-|---|---|
-| `POST /api/register`, `POST /api/login` | `{username, password}` -> `{token, username}`. Usernames are lower-cased (3-32 chars of `a-z 0-9 _ . -`), password 4-72 bytes. |
-| `GET /api/users` | `[{id, username}]` (everyone, including you) |
-| `GET /api/groups` | `[{id, name, member}]`: **all** groups; `member` says whether you joined (extra field) |
-| `POST /api/groups` `{name}` | 201; the creator is auto-joined |
-| `POST /api/groups/{id}/join` | idempotent |
-| `GET /api/history?with=<user>` | private chat, oldest first |
-| `GET /api/history?group_id=<id>` | group chat (extension; members only). Both accept `&limit=<n>` for the newest n |
+## Codecs
 
-Send `Authorization: Bearer <token>`. Errors: `{"type":"error","code":...,"detail":...}`.
-The same account can log in on several phones: the token is reused.
-Dashboard for the TA: `http://<laptop-ip>:8000/dashboard`.
+`server.dependencies.CodecAdapter` selects `protocols.json_protocol` or
+`protocols.custom_protocol` for the whole connection. The matching browser
+codecs are in `client/codecs.js`; `tests/test_protocol_parity.py` invokes them
+with Node and compares client frames, server frames, and sync batches against
+the Python outputs.
 
-## M3
-* Raw store/sync/group-DB numbers: `python benchmarks/db_benchmark.py --out benchmarks/results`
-  writes `db_comparison.json` and `.md` for `performance_results.md`.
-* End-to-end persistence ON vs OFF and group fan-out latency at sizes 2/5/10/20 need your
-  `performance.py` against a running server (OFF = start the server with `CHAT_DB_PATH=:memory:`).
+## Stats hooks
 
-## Deviations / ambiguities in `docs/api_contract.md` (please confirm as a team)
-1. `verify_login(username, password_hash_candidate)`: bcrypt hashes are salted, so they cannot be
-   compared as hashes. It is implemented as `verify_login(username, password)` (plaintext in, `bcrypt.checkpw`).
-2. `register_user` raises `DuplicateUserError` instead of returning a `DUPLICATE` value.
-3. `NOT_IN_GROUP` is 404 in the endpoint table but 403 in the status table. Implemented: joining or
-   reading a **non-existent** group -> 404, reading a group's history as a **non-member** -> 403.
-4. `GET /api/groups` returns all groups (with `member`) so users can find groups to join.
-5. 500 errors use code `SERVER_ERROR` (the contract lists no code for 500).
+The WebSocket endpoint calls `stats.on_connect(proto)` after authentication,
+`stats.on_disconnect(proto)` in cleanup, and records each received and
+successfully sent text frame. M4's `/stats` snapshot counts frames, UTF-8 bytes,
+and rates over its five-second window; dashboard-only totals are included.
+
+## REST decisions
+
+- Unknown usernames and wrong passwords both return `401 UNAUTHORIZED`.
+- Group create returns `{id,name}`; join returns `{id,name,joined}`.
+- Unknown groups return `404 GROUP_NOT_FOUND`; a non-member reading an existing
+  group's history gets `403 NOT_IN_GROUP`.
+- `GET /api/history?group_id=<id>` is the implemented group-history route.
+- `GET /api/groups` lists all groups and includes the caller's `member` boolean.
+- Register/login reuse the user's token, allowing simultaneous devices.
+
+The dashboard is available at `http://<laptop-ip>:8000/dashboard`.
+`CHAT_DB_PATH=:memory:` selects in-memory storage; otherwise the server uses
+`DB_PATH` from `server/config.py` unless `CHAT_DB_PATH` overrides it.

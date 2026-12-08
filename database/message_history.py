@@ -131,12 +131,15 @@ def get_group_history(group_id: int,
     return [_record(r) for r in rows]
 
 
-def get_messages_after(user_id: int, last_seen_seq: int) -> list[MessageRecord]:
+def get_messages_after(
+    user_id: int, last_seen_seq: int, limit: Optional[int] = None
+) -> list[MessageRecord]:
     """Offline sync: everything ``user_id`` should have with ``seq > last_seen_seq``.
 
     Includes messages the user sent, private messages addressed to them, and
     messages of every group they belong to.  Ascending ``seq`` (the order the
-    ``sync_batch`` must use).  Based only on the DB, never on socket history.
+    ``sync_batch`` must use). ``limit`` bounds one sync page when supplied.
+    Based only on the DB, never on socket history.
     """
     last_seen_seq = max(0, int(last_seen_seq))
     sql = _SELECT + """
@@ -148,8 +151,14 @@ def get_messages_after(user_id: int, last_seen_seq: int) -> list[MessageRecord]:
                 SELECT 1 FROM group_members gm
                 WHERE gm.group_id = m.group_id AND gm.user_id = ?))
       )
-    ORDER BY m.seq ASC
     """
+    params = [last_seen_seq, user_id, user_id, user_id]
+    if limit is not None:
+        limit = int(limit)
+        if limit < 0:
+            raise ValueError("limit must be non-negative")
+        sql += " LIMIT ?"
+        params.append(limit)
     with connection() as conn:
-        rows = conn.execute(sql, (last_seen_seq, user_id, user_id, user_id)).fetchall()
+        rows = conn.execute(sql, params).fetchall()
     return [_record(r) for r in rows]

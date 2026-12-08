@@ -1,10 +1,14 @@
 """Track active WebSocket connections and send encoded messages."""
 
+import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+import anyio
+
+from . import config
 from .dependencies import call_maybe_async, track_sent
 
 logger = logging.getLogger(__name__)
@@ -18,6 +22,7 @@ class ConnectionInfo:
     username: str
     codec: Any
     connected_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class ConnectionManager:
@@ -62,7 +67,24 @@ class ConnectionManager:
         self, websocket: Any, encoded_text: str, message_count: int = 0
     ) -> None:
         """Write one encoded frame and record it only after a successful send."""
-        await websocket.send_text(encoded_text)
+        try:
+            connection = self._by_socket.get(websocket)
+            if connection is None:
+                with anyio.fail_after(config.SEND_TIMEOUT_SECONDS):
+                    await websocket.send_text(encoded_text)
+            else:
+                async with connection.send_lock:
+                    with anyio.fail_after(config.SEND_TIMEOUT_SECONDS):
+                        await websocket.send_text(encoded_text)
+        except TimeoutError:
+            logger.warning("WebSocket send timed out; dropping the connection")
+            self.disconnect(websocket)
+            try:
+                with anyio.fail_after(config.SEND_TIMEOUT_SECONDS):
+                    await websocket.close(code=1011)
+            except Exception:
+                logger.exception("Could not close the timed-out WebSocket")
+            raise
         try:
             track_sent(len(encoded_text.encode("utf-8")), message_count)
         except Exception:
@@ -72,11 +94,20 @@ class ConnectionManager:
                 pass
 
     async def send_to_user(
-        self, username: str, message_obj: Any, message_count: int = 0
+        self,
+        username: str,
+        message_obj: Any,
+        message_count: int = 0,
+        exclude: Any = None,
     ) -> int:
-        """Encode and send to every device, removing failed sockets independently."""
-        sent = 0
-        for connection in self.get_connections(username):
+        """Send concurrently to devices so one slow socket cannot stall peers."""
+        connections = [
+            connection
+            for connection in self.get_connections(username)
+            if connection.websocket is not exclude
+        ]
+
+        async def send_one(connection: ConnectionInfo) -> bool:
             try:
                 encoder = getattr(connection.codec, "encode", connection.codec)
                 encoded = await call_maybe_async(encoder, message_obj)
@@ -86,9 +117,11 @@ class ConnectionManager:
             except Exception:
                 logger.exception("Failed to send message to user %s", username)
                 self.disconnect(connection.websocket)
-            else:
-                sent += 1
-        return sent
+                return False
+            return True
+
+        results = await asyncio.gather(*(send_one(connection) for connection in connections))
+        return sum(results)
 
 
 manager = ConnectionManager()

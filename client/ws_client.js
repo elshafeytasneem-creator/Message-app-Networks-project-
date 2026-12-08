@@ -7,10 +7,9 @@
 //   WSClient.setProtocol(proto)                 reconnect using the other codec
 //   WSClient.onMessage(cb)  WSClient.onStatus(cb)  WSClient.close()
 //
-// Phase 1: a fake server runs inside the browser (MockServer below), so no real server is needed.
-// Phase 2: open the page with  ?mock=0  (or change the default on the next line).
+// The real server is the default. Use ?mock=1 only for the browser mock.
 
-const USE_MOCK = new URLSearchParams(location.search).get("mock") !== "0";
+const USE_MOCK = new URLSearchParams(location.search).get("mock") === "1";
 
 const ACK_RESEND_MS = 3000;                         // contract: resend every 3 s until ACK
 const BACKOFF_MS = [1000, 2000, 4000, 8000, 10000]; // contract: 1,2,4,8,10 s (then stays at 10)
@@ -35,181 +34,22 @@ function lsGet(key, fallback) {
   try {
     const v = localStorage.getItem(key);
     return v === null ? fallback : JSON.parse(v);
-  } catch (e) { return fallback; }
+  } catch (e) {
+    console.warn("Could not read local storage key", key, e);
+    return fallback;
+  }
 }
 function lsSet(key, value) {
-  try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* storage blocked: ignore */ }
+  try { localStorage.setItem(key, JSON.stringify(value)); }
+  catch (e) { console.warn("Could not save local storage key", key, e); }
 }
 
-// ---------------------------------------------------------------------------
-// Codecs: Protocol A (JSON) and Protocol B (custom "C1|..." text)
-// These are simple stand-ins that follow docs/protocol_spec.md so the client works
-// on its own. In Phase 2 M3's JS codecs can replace them: WSClient.codecs.json = ...
-// A codec only needs encode_client_frame(envelope) and decode_server_frame(text).
-// ---------------------------------------------------------------------------
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-// Fields each type may contain (extra fields are rejected by the spec).
-const ALLOWED = {
-  msg:        ["type", "msg_id", "seq", "sender", "recipient", "payload", "created_at"],
-  group_msg:  ["type", "msg_id", "seq", "sender", "group_id", "payload", "created_at"],
-  ack:        ["type", "msg_id", "seq"],
-  sync:       ["type", "last_seen_seq"],
-  sync_batch: ["type", "messages"],
-  ping:       ["type"],
-  pong:       ["type"],
-  error:      ["type", "code", "detail"],
-};
-const JSON_ORDER = ["type", "msg_id", "seq", "sender", "recipient", "group_id", "payload",
-                    "created_at", "last_seen_seq", "messages", "code", "detail"];
-
-function badFormat(detail) {
-  const e = new Error("BAD_FORMAT: " + detail);
-  e.code = "BAD_FORMAT";
-  return e;
-}
-
-function validate(env) {
-  if (!env || typeof env !== "object" || !ALLOWED[env.type]) throw badFormat("unknown type");
-  for (const k of Object.keys(env)) {
-    if (!ALLOWED[env.type].includes(k)) throw badFormat("unexpected field " + k);
-  }
-  if ("msg_id" in env && !UUID_RE.test(env.msg_id)) throw badFormat("msg_id is not a UUID");
-  return env;
-}
-
-// ----- Protocol A: JSON -----
-function jsonOrdered(env) {
-  const out = {};
-  for (const k of JSON_ORDER) {
-    if (!(k in env)) continue;
-    out[k] = k === "messages" ? env[k].map(jsonOrdered) : env[k];
-  }
-  return out;
-}
-function jsonEncode(env) {
-  validate(env);
-  return JSON.stringify(jsonOrdered(env));
-}
-function jsonDecode(text) {
-  let env;
-  try { env = JSON.parse(text); } catch (e) { throw badFormat("not JSON"); }
-  validate(env);
-  if (env.type === "sync_batch") {
-    if (!Array.isArray(env.messages)) throw badFormat("messages must be a list");
-    env.messages.forEach(validate);
-  }
-  return env;
-}
-
-// ----- Protocol B: C1|type|field=value|...|PAYLOAD=text -----
-// Escapes: \\ for backslash, \| for pipe, \n, \r, and \e for "=" (inside message payloads).
-function esc(s, escapeEquals) {
-  return s.replace(/[\\|\n\r=]/g, (c) =>
-    c === "\\" ? "\\\\" : c === "|" ? "\\|" : c === "\n" ? "\\n" : c === "\r" ? "\\r"
-    : (escapeEquals ? "\\e" : "="));
-}
-function unesc(s) {
-  let out = "";
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (c !== "\\") { out += c; continue; }
-    const n = s[++i];
-    if (n === "\\") out += "\\";
-    else if (n === "|") out += "|";
-    else if (n === "n") out += "\n";
-    else if (n === "r") out += "\r";
-    else if (n === "e") out += "=";
-    else throw badFormat("bad escape");
-  }
-  return out;
-}
-function splitOnPipes(s) {            // split on "|" that is not escaped
-  const parts = [];
-  let cur = "";
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (c === "\\") { cur += c + (s[i + 1] === undefined ? "" : s[i + 1]); i++; }
-    else if (c === "|") { parts.push(cur); cur = ""; }
-    else cur += c;
-  }
-  parts.push(cur);
-  return parts;
-}
-
-const CUSTOM_FIELDS = ["msg_id", "seq", "sender", "recipient", "group_id", "created_at", "last_seen_seq", "code"];
-const INT_FIELDS = new Set(["seq", "group_id", "last_seen_seq", "count"]);
-
-function customEncode(env) {
-  validate(env);
-  const parts = ["C1", env.type];
-  for (const k of CUSTOM_FIELDS) {
-    if (env[k] !== undefined) parts.push(k + "=" + esc(String(env[k]), false));
-  }
-  if (env.type === "sync_batch") {
-    parts.push("count=" + env.messages.length);
-    parts.push("PAYLOAD=" + esc(env.messages.map(customEncode).join("\n"), false));
-  } else if (env.type === "msg" || env.type === "group_msg") {
-    parts.push("PAYLOAD=" + esc(env.payload, true));
-  } else if (env.type === "error") {
-    parts.push("PAYLOAD=" + esc(env.detail || "", true));
-  }
-  return parts.join("|");
-}
-function customDecode(text) {
-  if (typeof text !== "string" || text.includes("\0")) throw badFormat("bad frame");
-  const parts = splitOnPipes(text);
-  if (parts[0] !== "C1") throw badFormat("missing C1 marker");
-  const type = parts[1];
-  if (!ALLOWED[type]) throw badFormat("unknown type");
-  const env = { type };
-  const names = new Set();
-  let count = null;
-  let payloadRaw;
-  for (let i = 2; i < parts.length; i++) {
-    const eq = parts[i].indexOf("=");
-    if (eq < 1) throw badFormat("bad field");
-    const name = parts[i].slice(0, eq);
-    const raw = parts[i].slice(eq + 1);
-    if (names.has(name)) throw badFormat("duplicate field " + name);
-    names.add(name);
-    if (name === "PAYLOAD") {
-      if (i !== parts.length - 1) throw badFormat("PAYLOAD must be the last field");
-      payloadRaw = raw;
-    } else if (INT_FIELDS.has(name)) {
-      if (!/^\d+$/.test(raw)) throw badFormat(name + " must be digits");
-      if (name === "count") count = Number(raw); else env[name] = Number(raw);
-    } else if (CUSTOM_FIELDS.includes(name)) {
-      env[name] = unesc(raw);
-    } else {
-      throw badFormat("unknown field " + name);
-    }
-  }
-  if (count !== null && type !== "sync_batch") throw badFormat("count not allowed here");
-  if (type === "sync_batch") {
-    if (payloadRaw === undefined || count === null) throw badFormat("sync_batch needs count and PAYLOAD");
-    const inner = unesc(payloadRaw);
-    env.messages = inner === "" ? [] : inner.split("\n").map(customDecode);
-    if (env.messages.length !== count) throw badFormat("count does not match messages");
-  } else if (payloadRaw !== undefined) {
-    env[type === "error" ? "detail" : "payload"] = unesc(payloadRaw);
-  }
-  return validate(env);
-}
-
-function makeCodec(encode, decode) {
-  return {
-    encode_client_frame: encode, decode_server_frame: decode,   // what the client uses
-    encode_server_frame: encode, decode_client_frame: decode,   // used only by the mock server
-  };
-}
+const codecs = window.ChatCodecs;
 
 // ---------------------------------------------------------------------------
 // WSClient: the real logic (works the same with the mock or the real server)
 // ---------------------------------------------------------------------------
 const WSClient = (() => {
-  const codecs = { json: makeCodec(jsonEncode, jsonDecode), custom: makeCodec(customEncode, customDecode) };
-
   let ws = null;
   let session = null;                 // {token, username}
   let proto = "json";
@@ -228,13 +68,30 @@ const WSClient = (() => {
 
   const emit = (m) => messageCb(m);
   const setStatus = (s) => statusCb(s);
-  const seqKey = () => "last_seen_seq:" + session.username;
+  const seqKey = () => "last_sync_seq:" + session.username;
+  const outboxKey = () => "pending_messages:" + session.username;
 
-  function bumpSeq(seq) {
-    if (Number.isInteger(seq) && seq > lastSeenSeq) {
-      lastSeenSeq = seq;
-      lsSet(seqKey(), lastSeenSeq);
+  function persistPending() {
+    if (session) lsSet(outboxKey(), Array.from(pending.values(), (item) => item.env));
+  }
+
+  function restorePending() {
+    const saved = lsGet(outboxKey(), []);
+    pending.clear();
+    if (!Array.isArray(saved)) {
+      console.warn("Saved pending messages are not a list");
+      lsSet(outboxKey(), []);
+      return;
     }
+    saved.forEach((env) => {
+      try {
+        codecs[proto].encode_client_frame(env);
+        pending.set(env.msg_id, { env, lastSent: 0 });
+      } catch (e) {
+        console.warn("Discarding invalid saved pending message", e);
+      }
+    });
+    persistPending();
   }
 
   function sendRaw(env) {
@@ -266,7 +123,7 @@ const WSClient = (() => {
       ws = null;
       clearInterval(pingTimer);
       if (!active) return;
-      if (ev && ev.code === 1008) {             // server rejected the token or protocol
+      if (ev && ev.code === 1008) {             // 4408 heartbeat timeouts reconnect below
         active = false;
         setStatus("unauthorized");
         return;
@@ -289,12 +146,22 @@ const WSClient = (() => {
       case "pong": break;
       case "ack":
         pending.delete(env.msg_id);
-        bumpSeq(env.seq);
+        persistPending();
         emit(env);
         break;
       case "msg":
       case "group_msg": handleIncoming(env); break;
-      case "sync_batch": env.messages.forEach(handleIncoming); break;
+      case "sync_batch":
+        env.messages.forEach(handleIncoming);
+        if (env.messages.length) {
+          const batchSeq = env.messages[env.messages.length - 1].seq;
+          if (batchSeq > lastSeenSeq) {
+            lastSeenSeq = batchSeq;
+            lsSet(seqKey(), lastSeenSeq);
+          }
+        }
+        if (env.has_more) sendRaw({ type: "sync", last_seen_seq: lastSeenSeq });
+        break;
       case "error":
         if (env.code !== "DUPLICATE") emit(env);   // DUPLICATE is only informational
         break;
@@ -302,10 +169,10 @@ const WSClient = (() => {
   }
 
   function handleIncoming(m) {
-    bumpSeq(m.seq);
     // Our own message coming back (for example in a sync) counts as an ACK.
     if (pending.has(m.msg_id)) {
       pending.delete(m.msg_id);
+      persistPending();
       emit({ type: "ack", msg_id: m.msg_id, seq: m.seq });
       return;
     }
@@ -329,7 +196,9 @@ const WSClient = (() => {
     connect({ token, username, proto: p }) {
       session = { token, username };
       proto = p === "custom" ? "custom" : "json";
-      lastSeenSeq = lsGet(seqKey(), 0);
+      const savedSeq = lsGet(seqKey(), 0);
+      lastSeenSeq = Number.isSafeInteger(savedSeq) && savedSeq >= 0 ? savedSeq : 0;
+      restorePending();
       active = true;
       attempt = 0;
       startResendLoop();
@@ -339,6 +208,7 @@ const WSClient = (() => {
       seen.add(env.msg_id);
       const p = { env, lastSent: 0 };
       pending.set(env.msg_id, p);
+      persistPending();
       if (sendRaw(env)) p.lastSent = Date.now();
     },
     setProtocol(p) {                           // one connection = one codec, so reconnect
@@ -362,6 +232,7 @@ const WSClient = (() => {
       if (old) { try { old.close(); } catch (e) {} }
       pending.clear();
       seen.clear();
+      if (session) lsSet(outboxKey(), []);
       setStatus("offline");
     },
     onMessage(cb) { messageCb = cb; },
@@ -372,9 +243,7 @@ const WSClient = (() => {
 })();
 
 // ---------------------------------------------------------------------------
-// MockServer + MockSocket: a fake server for Phase 1. It follows the same contract
-// (REST login, token, sync, ACK with seq, duplicate handling), so the client code
-// above is exactly what will talk to the real server in Phase 2.
+// MockServer + MockSocket: an explicit browser-only demo mode.
 // ---------------------------------------------------------------------------
 const MockServer = (() => {
   const users = { alice: "123", bob: "123", carol: "123" };   // username -> password
@@ -449,12 +318,20 @@ const MockServer = (() => {
     if (env.type === "ping") { sock._out({ type: "pong" }); return; }
     if (env.type === "sync") {
       const list = messages.filter((m) => m.seq > env.last_seen_seq && visible(sock.user, m));
-      sock._out({ type: "sync_batch", messages: list.map(wire) });
+      sock._out({ type: "sync_batch", messages: list.map(wire), has_more: false });
       return;
     }
     if (env.type === "msg" || env.type === "group_msg") {
       const old = byId.get(env.msg_id);
-      if (old) { sock._out({ type: "ack", msg_id: old.msg_id, seq: old.seq }); return; }  // duplicate
+      if (old) {
+        if (old.sender !== sock.user) {
+          sock._out({ type: "error", code: "BAD_FORMAT", detail: "msg_id belongs to another sender" });
+        } else {
+          sock._out({ type: "ack", msg_id: old.msg_id, seq: old.seq });
+        }
+        return;
+      }
+      if (env.type === "msg") env.recipient = env.recipient.toLowerCase();
       if (env.type === "msg" && users[env.recipient] === undefined) {
         sock._out({ type: "error", code: "UNKNOWN_USER", detail: "Unknown user" }); return;
       }
@@ -477,13 +354,14 @@ const MockServer = (() => {
     const p = url.pathname;
 
     if (p === "/api/register" || p === "/api/login") {
-      const u = body && body.username, pw = body && body.password;
-      if (typeof u !== "string" || !u || typeof pw !== "string" || !pw) return err(400, "BAD_FORMAT", "Missing username or password");
+      const username = body && body.username, pw = body && body.password;
+      if (typeof username !== "string" || !username || typeof pw !== "string" || !pw) return err(400, "BAD_FORMAT", "Missing username or password");
+      const u = username.trim().toLowerCase();
       if (p === "/api/register") {
         if (users[u] !== undefined) return err(409, "DUPLICATE", "Username already exists");
         users[u] = pw; userIds[u] = nextUserId++;
       } else {
-        if (users[u] === undefined) return err(404, "UNKNOWN_USER", "Unknown user");
+        if (users[u] === undefined) return err(401, "UNAUTHORIZED", "Invalid username or password");
         if (users[u] !== pw) return err(401, "UNAUTHORIZED", "Wrong password");
       }
       seedFor(u);
@@ -506,12 +384,12 @@ const MockServer = (() => {
     const join = p.match(/^\/api\/groups\/(\d+)\/join$/);
     if (join && method === "POST") {
       const g = groups.find((x) => x.id === Number(join[1]));
-      if (!g) return err(404, "NOT_IN_GROUP", "No such group");
+      if (!g) return err(404, "GROUP_NOT_FOUND", "No such group");
       g.members.add(me);
       return done(200, { id: g.id, name: g.name, joined: true });
     }
     if (p === "/api/history" && method === "GET") {
-      const other = url.searchParams.get("with");
+      const other = (url.searchParams.get("with") || "").toLowerCase();
       if (!other) return err(400, "BAD_FORMAT", "Missing 'with'");
       if (users[other] === undefined) return err(404, "UNKNOWN_USER", "Unknown user");
       const list = messages

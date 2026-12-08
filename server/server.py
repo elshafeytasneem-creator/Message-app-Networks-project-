@@ -12,13 +12,14 @@ from .config import HOST, PORT
 from .connections import ConnectionInfo, manager
 from .dependencies import (
     call_maybe_async,
-    encode_json,
     get_codec,
-    snapshot,
     track_received,
     validate_token,
 )
 from .message_router import handle_message
+from .api_routes import router as api_router
+from .stats import on_connect, on_disconnect
+from protocols.json_protocol import encode_json
 
 
 logger = logging.getLogger(__name__)
@@ -29,28 +30,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 CLIENT_DIR = BASE_DIR / "client"
 
 app = FastAPI()
-
-# M4 API router: contract paths use /api; confirm router export and prefix ownership with M4.
-# from .api_routes import router
-# app.include_router(router, prefix="/api")
-
-
-@app.get("/stats")
-async def stats_endpoint() -> dict[str, int | float]:
-    """Return the contract stats snapshot."""
-    stats = await call_maybe_async(snapshot)
-    expected_fields = (
-        "active_connections",
-        "messages_sent",
-        "messages_received",
-        "messages_per_second",
-        "bytes_sent",
-        "bytes_received",
-        "bytes_per_second",
-    )
-    if not isinstance(stats, dict) or not all(key in stats for key in expected_fields):
-        raise TypeError("stats.snapshot() must return the contract StatsSnapshot fields")
-    return {key: stats[key] for key in expected_fields}
+app.include_router(api_router)
 
 
 async def _ping_connection(
@@ -83,6 +63,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     """Authenticate and manage one WebSocket connection."""
     await websocket.accept()
     username = None
+    connection_proto = None
     ping_task: asyncio.Task[None] | None = None
     try:
         proto = websocket.query_params.get("proto")
@@ -112,6 +93,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
         username = username.lower()
         info = manager.connect(username, websocket, codec)
+        connection_proto = proto
+        on_connect(proto)
         pong_event = asyncio.Event()
         ping_task = asyncio.create_task(_ping_connection(websocket, info, pong_event))
         logger.info("WebSocket connected for username=%s", username)
@@ -154,6 +137,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             except asyncio.CancelledError:
                 pass
         manager.disconnect(websocket)
+        if connection_proto is not None:
+            on_disconnect(connection_proto)
         if username is not None:
             logger.info("WebSocket connection cleaned up for username=%s", username)
         try:
@@ -179,5 +164,5 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     logger.info("Local URL: http://127.0.0.1:%s", PORT)
     logger.info("LAN URL: http://%s:%s", local_ip(), PORT)
-    logger.info("Dashboard URL: http://%s:%s/dashboard.html", local_ip(), PORT)
+    logger.info("Dashboard URL: http://%s:%s/dashboard", local_ip(), PORT)
     uvicorn.run(app, host=HOST, port=PORT)

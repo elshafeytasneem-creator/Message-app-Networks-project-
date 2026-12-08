@@ -154,6 +154,7 @@ function renderMessages() {
       div.appendChild(s);
     }
     const text = document.createElement("div");
+    text.className = "content";
     text.textContent = m.payload;
     const meta = document.createElement("div");
     meta.className = "meta";
@@ -207,8 +208,8 @@ async function ensureJoined(groupId) {
 // ---------- sending ----------
 $("send-form").onsubmit = (e) => {
   e.preventDefault();
-  const text = $("msg-input").value.trim();
-  if (!text || !state.current) return;
+  const text = $("msg-input").value;
+  if (!text.trim() || !state.current) return;
 
   // This is exactly what the contract allows a client to send. The server adds sender, seq, created_at.
   const env = state.current.startsWith("g:")
@@ -253,7 +254,6 @@ WSClient.onStatus((s) => {
 // ---------- session: login, logout, start ----------
 function startSession() {
   state.messages = lsGet("msgs:" + me(), []);
-  state.messages.forEach((m) => { if (m.status === "pending") m.status = "failed"; });  // lost while the page was closed
   state.byId = new Map(state.messages.map((m) => [m.msg_id, m]));
   state.joined = lsGet("joined:" + me(), {});
   state.unread = {};

@@ -1,4 +1,3 @@
-import importlib
 from contextlib import ExitStack
 from types import SimpleNamespace
 
@@ -6,9 +5,13 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from server import config, server as server_module, stubs
+from database import database
+from server.api_routes import router as api_router
+from server import config, server as server_module
 from server.connections import manager
 from server.server import app
+
+pytestmark = pytest.mark.usefixtures("server_db")
 
 
 def test_valid_connection_registers_and_disconnects():
@@ -16,6 +19,8 @@ def test_valid_connection_registers_and_disconnects():
     client = TestClient(app)
 
     with client.websocket_connect("/ws?token=alice-token&proto=json") as websocket:
+        websocket.send_json({"type": "ping"})
+        assert websocket.receive_json() == {"type": "pong"}
         assert manager.count() == 1
         websocket.close()
 
@@ -33,39 +38,25 @@ def test_token_user_connects_under_canonical_username(monkeypatch):
     )
     client = TestClient(app)
 
-    with client.websocket_connect("/ws?token=alice-token&proto=json"):
+    with client.websocket_connect("/ws?token=alice-token&proto=json") as websocket:
+        websocket.send_json({"type": "ping"})
+        assert websocket.receive_json() == {"type": "pong"}
         assert len(manager.get_connections("alice")) == 1
         assert manager.get_connections("ALICE") == []
 
 
-def test_stub_seed_users_are_loaded_when_module_starts():
-    """Proves stub authentication tokens are seeded during module initialization."""
-    importlib.reload(stubs)
-
-    assert stubs.validate_token("alice-token").username == "alice"
-    assert stubs.validate_token("bob-token").username == "bob"
+def test_seed_users_are_available_in_the_isolated_database(server_db):
+    """Proves test identities and bearer tokens come from the real database."""
+    assert database.validate_token("alice-token").username == "alice"
+    assert database.validate_token("bob-token").username == "bob"
 
 
-def test_stats_endpoint_matches_contract_shape(monkeypatch):
-    """Proves the stats route returns only contract fields, even after extension."""
-    monkeypatch.setattr(
-        server_module,
-        "snapshot",
-        lambda: {
-            "active_connections": 0,
-            "messages_sent": 0,
-            "messages_received": 0,
-            "messages_per_second": 0.0,
-            "bytes_sent": 0,
-            "bytes_received": 0,
-            "bytes_per_second": 0.0,
-            "extension_metric": 123,
-        },
-    )
+def test_stats_endpoint_returns_contract_and_dashboard_fields():
+    """Proves the single stats route exposes M4 counters and dashboard extras."""
     response = TestClient(app).get("/stats")
 
     assert response.status_code == 200
-    assert set(response.json()) == {
+    assert {
         "active_connections",
         "messages_sent",
         "messages_received",
@@ -73,7 +64,10 @@ def test_stats_endpoint_matches_contract_shape(monkeypatch):
         "bytes_sent",
         "bytes_received",
         "bytes_per_second",
-    }
+    }.issubset(response.json())
+    assert {"peak_connections", "connections_by_proto"}.issubset(response.json())
+    assert sum(route.path == "/stats" for route in api_router.routes) == 1
+    assert not any(getattr(route, "path", None) == "/stats" for route in app.routes)
 
 
 @pytest.mark.parametrize(
@@ -144,6 +138,10 @@ def test_two_clients_can_be_connected_at_once():
         second = stack.enter_context(
             client.websocket_connect("/ws?token=bob-token&proto=json")
         )
+        first.send_json({"type": "ping"})
+        second.send_json({"type": "ping"})
+        assert first.receive_json() == {"type": "pong"}
+        assert second.receive_json() == {"type": "pong"}
         assert manager.count() == 2
 
         first.close()
@@ -162,8 +160,8 @@ def test_ping_timeout_disconnects_silent_client(monkeypatch):
     client = TestClient(app)
 
     with client.websocket_connect("/ws?token=alice-token&proto=json") as websocket:
-        assert manager.count() == 1
         assert websocket.receive_json() == {"type": "ping"}
+        assert manager.count() == 1
         with pytest.raises(WebSocketDisconnect) as disconnect:
             websocket.receive_text()
         assert disconnect.value.code == 4408

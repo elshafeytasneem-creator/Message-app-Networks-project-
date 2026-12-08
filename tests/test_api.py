@@ -64,7 +64,7 @@ def test_login_success_wrong_password_unknown_user(client):
     assert_error(client.post("/api/login", json={"username": "alice", "password": "wrong-pw"}),
                  401, "UNAUTHORIZED")
     assert_error(client.post("/api/login", json={"username": "ghost", "password": "pw12"}),
-                 404, "UNKNOWN_USER")
+                 401, "UNAUTHORIZED")
     assert_error(client.post("/api/login", json={"username": "alice"}), 400, "BAD_FORMAT")
 
 
@@ -140,9 +140,9 @@ def test_group_error_cases(client):
     t = reg(client, "alice")
     for bad in ({}, {"name": ""}, {"name": "   "}, {"name": 5}, {"name": "x" * 65}):
         assert_error(client.post("/api/groups", json=bad, headers=hdr(t)), 400, "BAD_FORMAT")
-    assert_error(client.post("/api/groups/999/join", headers=hdr(t)), 404, "NOT_IN_GROUP")
+    assert_error(client.post("/api/groups/999/join", headers=hdr(t)), 404, "GROUP_NOT_FOUND")
     assert_error(client.post("/api/groups/abc/join", headers=hdr(t)), 400, "BAD_FORMAT")
-    assert_error(client.get("/api/history?group_id=999", headers=hdr(t)), 404, "NOT_IN_GROUP")
+    assert_error(client.get("/api/history?group_id=999", headers=hdr(t)), 404, "GROUP_NOT_FOUND")
 
 
 # --------------------------------------------------------------- stats/dashboard

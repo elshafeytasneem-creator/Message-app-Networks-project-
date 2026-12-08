@@ -1,6 +1,6 @@
 """REST endpoints (register, login, history, users, groups) plus /stats and /dashboard.
 
-Owner: M4.   Wiring (M1, in ``server/main.py``)::
+Owner: M4.   Wiring (M1, in ``server/server.py``)::
 
     from server.api_routes import router
     app.include_router(router)
@@ -156,11 +156,9 @@ async def register(request: Request):
 @router.post("/api/login")
 async def login(request: Request):
     username, password = _credentials(await _body(request))
-    if await run_in_threadpool(db.get_user_by_username, username) is None:
-        raise ApiError(404, "UNKNOWN_USER", "No such user")
     user = await run_in_threadpool(auth.verify_login, username, password)
     if user is None:
-        raise ApiError(401, "UNAUTHORIZED", "Wrong password")
+        raise ApiError(401, "UNAUTHORIZED", "Invalid username or password")
     return {"token": user.token, "username": user.username}
 
 
@@ -197,7 +195,7 @@ async def get_history(request: Request, user: db.UserRecord = Depends(current_us
 
     group_id = _optional_int(group_raw, "group_id", 1)
     if await run_in_threadpool(grp.get_group, group_id) is None:
-        raise ApiError(404, "NOT_IN_GROUP", "No such group")
+        raise ApiError(404, "GROUP_NOT_FOUND", "No such group")
     if not await run_in_threadpool(grp.is_member, group_id, user.id):
         raise ApiError(403, "NOT_IN_GROUP", "You are not a member of this group")
     rows = await run_in_threadpool(history.get_group_history, group_id, limit)
@@ -230,8 +228,10 @@ async def create_group(request: Request, user: db.UserRecord = Depends(current_u
 @router.post("/api/groups/{group_id}/join")
 async def join_group(group_id: int, user: db.UserRecord = Depends(current_user)):
     group = await run_in_threadpool(grp.get_group, group_id)
-    if group is None or not await run_in_threadpool(grp.join_group, group_id, user.id):
-        raise ApiError(404, "NOT_IN_GROUP", "No such group")
+    if group is None:
+        raise ApiError(404, "GROUP_NOT_FOUND", "No such group")
+    if not await run_in_threadpool(grp.join_group, group_id, user.id):
+        raise ApiError(404, "GROUP_NOT_FOUND", "No such group")
     return {"id": group.id, "name": group.name, "joined": True}
 
 

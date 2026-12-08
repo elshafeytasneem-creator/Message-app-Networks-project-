@@ -4,8 +4,12 @@ import uuid
 
 import pytest
 
-from server import message_router, stubs
+from database import database, message_history
+from protocols import custom_protocol
+from server import message_router
 from server.connections import manager
+
+pytestmark = pytest.mark.usefixtures("server_db")
 
 
 class FakeSocket:
@@ -82,7 +86,28 @@ def test_duplicate_message_resends_ack_without_storing_or_forwarding():
     assert len(alice.messages) == 2
     assert alice.messages[0] == alice.messages[1]
     assert len(bob.messages) == 1
-    assert len(stubs._messages_by_id) == 1
+    assert message_history.get_message_by_msg_id(message["msg_id"]) is not None
+
+
+def test_msg_id_owned_by_another_sender_is_rejected():
+    """Proves a different authenticated sender cannot claim a stored message ID."""
+    alice_info, alice = connect("alice")
+    bob_info, bob = connect("bob")
+    message = private_message(recipient="bob")
+
+    asyncio.run(message_router.handle_message(alice_info, message))
+    asyncio.run(
+        message_router.handle_message(
+            bob_info,
+            private_message(recipient="alice", msg_id=message["msg_id"]),
+        )
+    )
+
+    assert alice.messages == [{"type": "ack", "msg_id": message["msg_id"], "seq": 1}]
+    assert [item["type"] for item in bob.messages] == ["msg", "error"]
+    assert bob.messages[-1]["code"] == "BAD_FORMAT"
+    record = message_history.get_message_by_msg_id(message["msg_id"])
+    assert record.sender == "alice"
 
 
 def test_offline_recipient_receives_message_in_sync_batch():
@@ -177,7 +202,9 @@ def test_group_message_fans_out_and_non_member_is_rejected():
     assert bob.messages[0]["type"] == "group_msg"
     assert carol.messages[0]["type"] == "group_msg"
     assert dave.messages[0]["code"] == "NOT_IN_GROUP"
-    assert len(stubs._messages_by_id) == 1
+    assert message_history.get_message_by_msg_id(
+        alice.messages[0]["msg_id"]
+    ) is not None
 
 
 def test_failed_recipient_socket_does_not_block_other_deliveries():
@@ -202,6 +229,12 @@ def test_failed_recipient_socket_does_not_block_other_deliveries():
         {"type": "missing"},
         {"type": "msg", "msg_id": "not-a-uuid", "recipient": "bob", "payload": "x"},
         {"type": "msg", "msg_id": str(uuid.uuid4()), "payload": "x"},
+        {
+            "type": "msg",
+            "msg_id": str(uuid.uuid4()),
+            "recipient": "bob",
+            "payload": " \n\t ",
+        },
     ],
 )
 def test_bad_input_returns_bad_format_only_to_sender(message):
@@ -255,7 +288,10 @@ def test_dedupe_cache_evicts_oldest_entry(monkeypatch):
 
     assert len(bob.messages) == 3
     assert alice.messages[-1]["seq"] == 1
-    assert len(stubs._messages_by_id) == 3
+    assert all(
+        message_history.get_message_by_msg_id(message["msg_id"]) is not None
+        for message in messages
+    )
 
 
 def test_duplicate_is_checked_against_store_after_cache_eviction():
@@ -271,7 +307,7 @@ def test_duplicate_is_checked_against_store_after_cache_eviction():
     assert len(alice.messages) == 2
     assert alice.messages[0] == alice.messages[1]
     assert len(bob.messages) == 1
-    assert len(stubs._messages_by_id) == 1
+    assert message_history.get_message_by_msg_id(message["msg_id"]) is not None
 
 
 def test_sync_batch_maps_schema_records_to_wire_shape_in_sequence_order():
@@ -298,22 +334,49 @@ def test_sync_batch_maps_schema_records_to_wire_shape_in_sequence_order():
     assert messages[1]["type"] == "group_msg"
 
 
+def test_sync_batch_is_capped_and_indicates_continuation():
+    """Proves sync returns 200 records, then the remaining record by cursor."""
+    alice = database.get_user_by_username("alice")
+    bob = database.get_user_by_username("bob")
+    for index in range(201):
+        message_history.store_message(
+            str(uuid.uuid4()), alice.id, bob.id, None, f"message-{index}"
+        )
+    bob_info, bob_socket = connect("bob")
+
+    asyncio.run(
+        message_router.handle_message(
+            bob_info, {"type": "sync", "last_seen_seq": 0}
+        )
+    )
+    first_batch = bob_socket.messages[0]
+    assert len(first_batch["messages"]) == 200
+    assert first_batch["has_more"] is True
+    last_seq = first_batch["messages"][-1]["seq"]
+
+    asyncio.run(
+        message_router.handle_message(
+            bob_info, {"type": "sync", "last_seen_seq": last_seq}
+        )
+    )
+    second_batch = bob_socket.messages[1]
+    assert len(second_batch["messages"]) == 1
+    assert second_batch["messages"][0]["seq"] == 201
+    assert second_batch["has_more"] is False
+
+
 def test_stored_message_record_uses_schema_column_names():
     """Proves stored message fields match the database schema."""
     alice_info, _ = connect("alice")
-    asyncio.run(message_router.handle_message(alice_info, private_message()))
+    message = private_message()
+    asyncio.run(message_router.handle_message(alice_info, message))
 
-    record = next(iter(stubs._messages_by_id.values()))
-    assert tuple(record.__dataclass_fields__) == (
-        "seq",
-        "msg_id",
-        "sender_id",
-        "recipient_id",
-        "group_id",
-        "payload",
-        "created_at",
-    )
-    assert stubs.get_user_by_username("alice").password_hash.startswith("$2")
+    record = message_history.get_message_by_msg_id(message["msg_id"])
+    assert record.sender == "alice"
+    assert record.recipient == "bob"
+    user = database.get_user_by_username("alice")
+    assert user.token == "alice-token"
+    assert not hasattr(user, "password_hash")
 
 
 def test_custom_codec_round_trip_and_malformed_input():
@@ -328,7 +391,9 @@ def test_custom_codec_round_trip_and_malformed_input():
         "created_at": "2026-12-07T10:00:00Z",
     }
 
-    encoded = stubs.encode_custom(envelope)
+    encoded = custom_protocol.encode_custom(envelope)
 
-    assert stubs.decode_text(encoded, "server_to_client") == envelope
-    assert stubs.decode_text("C1|ping|unknown=x", "client_to_server") == "BAD_FORMAT"
+    assert custom_protocol.decode_text(encoded, "server_to_client") == envelope
+    assert custom_protocol.decode_text(
+        "C1|ping|unknown=x", "client_to_server"
+    ) == "BAD_FORMAT"

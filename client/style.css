@@ -41,8 +41,9 @@ html, body {
   flex-direction: column;
   gap: 12px;
 }
-input, select {
+input, textarea, select {
   font-size: 16px; /* avoids iOS zoom on focus */
+  font-family: inherit;
   padding: 12px;
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -159,6 +160,7 @@ button:disabled { opacity: .6; }
 }
 .msg.mine { background: var(--mine); align-self: flex-end; }
 .msg .sender { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
+.msg .content { white-space: pre-wrap; }
 .msg .meta { font-size: 11px; color: var(--muted); margin-top: 3px; text-align: right; }
 .msg .meta.failed { color: #dc2626; }
 
@@ -169,7 +171,7 @@ button:disabled { opacity: .6; }
   background: var(--card);
   border-top: 1px solid var(--border);
 }
-.input-bar input { flex: 1; }
+.input-bar textarea { flex: 1; min-height: 44px; max-height: 160px; resize: vertical; }
 
 /* ---------- Toast ---------- */
 .toast {

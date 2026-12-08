@@ -1,10 +1,26 @@
 """Member 3 benchmark for the final JSON and C1 application protocols."""
-import asyncio, csv, json, statistics, sys, time, timeit, urllib.request, uuid
+import asyncio
+import csv
+import json
+import statistics
+import sys
+import time
+import timeit
+import urllib.request
+import uuid
+from pathlib import Path
+
 import websockets
-from message_router import PROTOCOLS
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from protocols import custom_protocol, json_protocol
 
 URL=sys.argv[1] if len(sys.argv)>1 else "ws://127.0.0.1:8000/ws"
 CLIENT_COUNTS=[2,5,10,25,50]; MSGS_PER_CLIENT=20; PASSWORD="benchpass"
+PROTOCOLS = {"json": json_protocol, "custom": custom_protocol}
 
 def register(name):
     request=urllib.request.Request("http://"+URL.split("://",1)[1].split("/",1)[0]+"/api/register",data=json.dumps({"username":name,"password":PASSWORD}).encode(),headers={"Content-Type":"application/json"},method="POST")
@@ -13,22 +29,39 @@ def register(name):
 def micro_benchmark():
     sample={"type":"msg","msg_id":str(uuid.uuid4()),"recipient":"alice","payload":"benchmark message"}; rows=[]
     for name,codec in PROTOCOLS.items():
-        frame=codec.encode_client(sample); secs=timeit.timeit(lambda: codec.decode(codec.encode_client(sample)),number=20000)/20000
+        frame=codec.encode_client(sample); secs=timeit.timeit(lambda: codec.decode_text(codec.encode_client(sample), "client_to_server"),number=20000)/20000
         rows.append({"protocol":name,"frame_bytes":len(frame.encode()),"encode_decode_us":round(secs*1e6,1)})
     return rows
+
+async def receive_server(ws, codec):
+    while True:
+        message = codec.decode_text(await ws.recv(), "server_to_client")
+        if message == "BAD_FORMAT":
+            continue
+        if message.get("type") == "ping":
+            await ws.send(codec.encode_client({"type": "pong"}))
+            continue
+        return message
 
 async def connect_bot(i,proto):
     name=f"bot_{proto}_{i}_{uuid.uuid4().hex[:6]}"; account=await asyncio.to_thread(register,name)
     ws=await websockets.connect(f"{URL}?proto={proto}&token={account['token']}")
-    await asyncio.sleep(.1)
+    codec=PROTOCOLS[proto]
+    await ws.send(codec.encode_client({"type":"sync","last_seen_seq":0}))
+    if (await receive_server(ws, codec)).get("type") != "sync_batch":
+        await ws.close()
+        raise RuntimeError("server did not complete initial sync")
     return name,ws,PROTOCOLS[proto]
 
 async def run_trial(n,proto):
     bots=await asyncio.gather(*(connect_bot(i,proto) for i in range(n))); sent_at={}; latencies=[]; expected=n*MSGS_PER_CLIENT; done=asyncio.Event()
     async def listen(name,ws,codec):
         async for raw in ws:
-            try:m=codec.decode_server(raw)
+            try:m=codec.decode_text(raw, "server_to_client")
             except Exception:continue
+            if m == "BAD_FORMAT":continue
+            if m.get("type") == "ping":
+                await ws.send(codec.encode_client({"type":"pong"})); continue
             if m.get("type") in {"msg","group_msg"} and m.get("sender")!=name and m.get("msg_id") in sent_at:
                 latencies.append(time.perf_counter()-sent_at[m["msg_id"]])
                 if len(latencies)>=expected:done.set()

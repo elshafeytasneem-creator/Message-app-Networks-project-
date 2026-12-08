@@ -1,21 +1,30 @@
 import asyncio
+import time
 
+from server import config
 from server.connections import ConnectionManager
 
 
 class FakeSocket:
-    def __init__(self, fail=False):
+    def __init__(self, fail=False, delay=0):
         self.fail = fail
+        self.delay = delay
         self.sent = []
         self.accept_calls = 0
+        self.close_codes = []
 
     async def accept(self):
         self.accept_calls += 1
 
     async def send_text(self, text):
+        if self.delay:
+            await asyncio.sleep(self.delay)
         if self.fail:
             raise RuntimeError("socket send failed")
         self.sent.append(text)
+
+    async def close(self, code=1000):
+        self.close_codes.append(code)
 
 
 class FakeCodec:
@@ -157,3 +166,23 @@ def test_send_accepts_contract_encoder_function():
 
     assert sent == 1
     assert socket.sent == ["json:ping"]
+
+
+def test_slow_socket_times_out_without_blocking_a_peer(monkeypatch):
+    """Proves timed-out sockets are dropped while another device receives promptly."""
+    monkeypatch.setattr(config, "SEND_TIMEOUT_SECONDS", 0.02)
+    manager = ConnectionManager()
+    slow = FakeSocket(delay=0.2)
+    fast = FakeSocket()
+    manager.connect("alice", slow, FakeCodec("slow"))
+    manager.connect("alice", fast, FakeCodec("fast"))
+
+    started = time.monotonic()
+    sent = asyncio.run(manager.send_to_user("alice", {"type": "ping"}))
+    elapsed = time.monotonic() - started
+
+    assert sent == 1
+    assert fast.sent == ["fast:ping"]
+    assert slow.close_codes == [1011]
+    assert manager.count() == 1
+    assert elapsed < 0.15

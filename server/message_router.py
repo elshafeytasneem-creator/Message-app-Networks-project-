@@ -1,5 +1,6 @@
 """Temporary message dispatch and delivery logic for the WebSocket server."""
 
+import asyncio
 import logging
 import uuid
 from collections import OrderedDict
@@ -14,11 +15,10 @@ from .dependencies import (
     get_group,
     get_group_members,
     get_messages_after,
-    get_user_by_id,
     get_user_by_username,
     store_message,
-    track_received,
 )
+from protocols.common import ProtocolError
 
 
 logger = logging.getLogger(__name__)
@@ -80,7 +80,7 @@ def _valid_msg_id(value: Any) -> bool:
 
 
 def _valid_payload(value: Any) -> bool:
-    return isinstance(value, str)
+    return isinstance(value, str) and bool(value.strip())
 
 
 def _record_value(record: Any, key: str) -> Any:
@@ -101,6 +101,22 @@ def _is_existing_record(result: Any) -> bool:
         getattr(result, "was_existing", False)
         or getattr(result, "existing", False)
         or type(result).__name__ == "ExistingRecord"
+    )
+
+
+def _duplicate_conflicts(
+    existing: Any,
+    sender_id: int,
+    recipient_id: int | None = None,
+    group_id: int | None = None,
+) -> bool:
+    if _record_value(existing, "sender_id") != sender_id:
+        return True
+    if group_id is not None:
+        return _record_value(existing, "group_id") != group_id
+    return (
+        _record_value(existing, "group_id") is not None
+        or _record_value(existing, "recipient_id") != recipient_id
     )
 
 
@@ -141,7 +157,8 @@ async def _handle_private_message(
 
     message["sender"] = info.username
     sender_id = await _sender_id(info)
-    recipient = await call_maybe_async(get_user_by_username, message["recipient"])
+    recipient_username = message["recipient"].lower()
+    recipient = await call_maybe_async(get_user_by_username, recipient_username)
     recipient_id = _record_value(recipient, "id")
     if sender_id is None:
         await reply(info, error("UNAUTHORIZED", "Sender is not a known user"))
@@ -150,6 +167,14 @@ async def _handle_private_message(
     msg_id = message["msg_id"]
     existing = await call_maybe_async(get_existing_message, msg_id)
     if existing is not None:
+        if _duplicate_conflicts(
+            existing, sender_id, recipient_id=recipient_id
+        ):
+            await reply(
+                info,
+                error("BAD_FORMAT", "msg_id conflicts with a stored message"),
+            )
+            return
         seq = _result_seq(existing)
         _cache_seq(msg_id, seq)
         await reply(info, {"type": "ack", "msg_id": msg_id, "seq": seq})
@@ -175,10 +200,13 @@ async def _handle_private_message(
         message["payload"],
         created_at,
     )
+    if _is_existing_record(result) and _duplicate_conflicts(
+        result, sender_id, recipient_id=recipient_id
+    ):
+        await reply(info, error("BAD_FORMAT", "msg_id conflicts with a stored message"))
+        return
     seq = _result_seq(result)
     _cache_seq(msg_id, seq)
-    if not _is_existing_record(result):
-        track_received(message_count=1)
     await reply(info, {"type": "ack", "msg_id": msg_id, "seq": seq})
     if _is_existing_record(result):
         return
@@ -195,10 +223,10 @@ async def _handle_private_message(
     if recipient_name == info.username:
         await _deliver_to_other_connections(info, outgoing)
     else:
-        await manager.send_to_user(
-            recipient_name, outgoing, message_count=1
+        await asyncio.gather(
+            manager.send_to_user(recipient_name, outgoing, message_count=1),
+            _deliver_to_other_connections(info, outgoing),
         )
-        await _deliver_to_other_connections(info, outgoing)
 
 
 async def _handle_group_message(
@@ -227,6 +255,12 @@ async def _handle_group_message(
     msg_id = message["msg_id"]
     existing = await call_maybe_async(get_existing_message, msg_id)
     if existing is not None:
+        if _duplicate_conflicts(existing, sender_id, group_id=group_id):
+            await reply(
+                info,
+                error("BAD_FORMAT", "msg_id conflicts with a stored message"),
+            )
+            return
         seq = _result_seq(existing)
         _cache_seq(msg_id, seq)
         await reply(info, {"type": "ack", "msg_id": msg_id, "seq": seq})
@@ -252,10 +286,13 @@ async def _handle_group_message(
         message["payload"],
         created_at,
     )
+    if _is_existing_record(result) and _duplicate_conflicts(
+        result, sender_id, group_id=group_id
+    ):
+        await reply(info, error("BAD_FORMAT", "msg_id conflicts with a stored message"))
+        return
     seq = _result_seq(result)
     _cache_seq(msg_id, seq)
-    if not _is_existing_record(result):
-        track_received(message_count=1)
     await reply(info, {"type": "ack", "msg_id": msg_id, "seq": seq})
     if _is_existing_record(result):
         return
@@ -276,35 +313,25 @@ async def _handle_group_message(
         if isinstance(user_id, int) and user_id in member_ids:
             online_user_ids[user_id] = username
 
+    deliveries = []
     for user_id in member_ids:
         username = online_user_ids.get(user_id)
         if username is None:
             continue
-        try:
-            if username == info.username:
-                await _deliver_to_other_connections(info, outgoing)
-            else:
-                await manager.send_to_user(
-                    username, outgoing, message_count=1
-                )
-        except Exception:
-            logger.exception(
-                "Could not deliver group message to username=%s", username
+        if username == info.username:
+            deliveries.append(_deliver_to_other_connections(info, outgoing))
+        else:
+            deliveries.append(
+                manager.send_to_user(username, outgoing, message_count=1)
             )
+    if deliveries:
+        await asyncio.gather(*deliveries)
 async def _deliver_to_other_connections(
     info: ConnectionInfo, message: dict[str, Any]
 ) -> None:
-    for connection in manager.get_connections(info.username):
-        if connection.websocket is info.websocket:
-            continue
-        try:
-            encoded = await call_maybe_async(connection.codec.encode, message)
-            await manager.send_encoded(
-                connection.websocket, encoded, message_count=1
-            )
-        except Exception:
-            logger.exception("Could not forward message to username=%s", info.username)
-            manager.disconnect(connection.websocket)
+    await manager.send_to_user(
+        info.username, message, message_count=1, exclude=info.websocket
+    )
 
 
 async def _handle_sync(info: ConnectionInfo, message: dict[str, Any]) -> None:
@@ -326,41 +353,38 @@ async def _handle_sync(info: ConnectionInfo, message: dict[str, Any]) -> None:
     if user_id is None:
         await reply(info, error("UNAUTHORIZED", "Sender is not a known user"))
         return
-    records = await call_maybe_async(get_messages_after, user_id, last_seen_seq)
-    messages = []
-    for record in records:
-        sender_id = _record_value(record, "sender_id")
-        sender = await call_maybe_async(get_user_by_id, sender_id)
-        sender_name = _record_value(sender, "username")
-        group_id = _record_value(record, "group_id")
-        if group_id is not None:
-            outgoing = {
-                "type": "group_msg",
-                "msg_id": _record_value(record, "msg_id"),
-                "seq": _record_value(record, "seq"),
-                "sender": sender_name,
-                "group_id": group_id,
-                "payload": _record_value(record, "payload"),
-                "created_at": _record_value(record, "created_at"),
-            }
+    records = await call_maybe_async(
+        get_messages_after, user_id, last_seen_seq, config.SYNC_BATCH_SIZE + 1
+    )
+    has_more = len(records) > config.SYNC_BATCH_SIZE
+    records = records[: config.SYNC_BATCH_SIZE]
+    messages = [record.to_envelope() for record in records]
+    low = 1 if messages else 0
+    high = len(messages)
+    batch = None
+
+    while low <= high:
+        count = (low + high) // 2
+        candidate = {
+            "type": "sync_batch",
+            "messages": messages[:count],
+            "has_more": has_more or count < len(messages),
+        }
+        try:
+            await call_maybe_async(info.codec.encode, candidate)
+        except ProtocolError:
+            high = count - 1
         else:
-            recipient = await call_maybe_async(
-                get_user_by_id, _record_value(record, "recipient_id")
-            )
-            outgoing = {
-                "type": "msg",
-                "msg_id": _record_value(record, "msg_id"),
-                "seq": _record_value(record, "seq"),
-                "sender": sender_name,
-                "recipient": _record_value(recipient, "username"),
-                "payload": _record_value(record, "payload"),
-                "created_at": _record_value(record, "created_at"),
-            }
-        messages.append(outgoing)
+            batch = candidate
+            low = count + 1
+
+    if batch is None:
+        await reply(info, error("BAD_FORMAT", "A stored message exceeds the frame limit"))
+        return
     await reply(
         info,
-        {"type": "sync_batch", "messages": messages},
-        message_count=len(messages),
+        batch,
+        message_count=len(batch["messages"]),
     )
 
 

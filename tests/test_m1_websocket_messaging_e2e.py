@@ -7,9 +7,19 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from server import stubs
+from database import message_history
 from server.connections import manager
 from server.server import app
+
+pytestmark = pytest.mark.usefixtures("server_db")
+
+
+@pytest.fixture(autouse=True)
+def fast_heartbeat(monkeypatch):
+    from server import config
+
+    monkeypatch.setattr(config, "PING_INTERVAL", 1)
+    monkeypatch.setattr(config, "PONG_TIMEOUT", 60)
 
 
 def _connected_socket(stack, client, token):
@@ -17,8 +27,21 @@ def _connected_socket(stack, client, token):
         client.websocket_connect(f"/ws?token={token}&proto=json")
     )
     websocket.send_json({"type": "sync", "last_seen_seq": 0})
-    assert websocket.receive_json() == {"type": "sync_batch", "messages": []}
+    assert _receive_json(websocket) == {
+        "type": "sync_batch",
+        "messages": [],
+        "has_more": False,
+    }
     return websocket
+
+
+def _receive_json(websocket):
+    while True:
+        message = websocket.receive_json()
+        if message.get("type") == "ping":
+            websocket.send_json({"type": "pong"})
+            continue
+        return message
 
 
 def _private_message(msg_id, recipient, payload="e2e"):
@@ -32,7 +55,7 @@ def _private_message(msg_id, recipient, payload="e2e"):
 
 def _receive_ack(websocket):
     while True:
-        message = websocket.receive_json()
+        message = _receive_json(websocket)
         if message["type"] == "ack":
             return message
 
@@ -46,8 +69,8 @@ def test_private_messages_work_in_both_directions():
 
         alice_id = str(uuid.uuid4())
         alice.send_json(_private_message(alice_id, "bob", "from alice"))
-        alice_ack = alice.receive_json()
-        bob_message = bob.receive_json()
+        alice_ack = _receive_json(alice)
+        bob_message = _receive_json(bob)
         assert alice_ack == {
             "type": "ack",
             "msg_id": alice_id,
@@ -58,8 +81,8 @@ def test_private_messages_work_in_both_directions():
 
         bob_id = str(uuid.uuid4())
         bob.send_json(_private_message(bob_id, "alice", "from bob"))
-        bob_ack = bob.receive_json()
-        alice_message = alice.receive_json()
+        bob_ack = _receive_json(bob)
+        alice_message = _receive_json(alice)
         assert bob_ack == {
             "type": "ack",
             "msg_id": bob_id,
@@ -69,8 +92,10 @@ def test_private_messages_work_in_both_directions():
         assert alice_message["payload"] == "from bob"
 
         snapshot = client.get("/stats").json()
-        assert snapshot["messages_received"] == 2
-        assert snapshot["messages_sent"] == 2
+        # Keepalive pongs may race the snapshot and count as inbound frames.
+        assert snapshot["messages_received"] >= 4
+        # A keepalive may race the snapshot and is counted as a sent frame.
+        assert snapshot["messages_sent"] >= 6
         assert snapshot["bytes_received"] > 0
         assert snapshot["bytes_sent"] > 0
 
@@ -85,8 +110,8 @@ def test_private_recipient_is_resolved_and_forwarded_with_canonical_username():
 
         alice.send_json(_private_message(msg_id, "BOB"))
 
-        assert alice.receive_json()["type"] == "ack"
-        delivered = bob.receive_json()
+        assert _receive_json(alice)["type"] == "ack"
+        delivered = _receive_json(bob)
         assert delivered["msg_id"] == msg_id
         assert delivered["recipient"] == "bob"
 
@@ -114,7 +139,7 @@ def test_twenty_websocket_connections_can_send_and_receive():
             )
 
         for index, websocket in enumerate(sockets):
-            received = [websocket.receive_json() for _ in range(20)]
+            received = [_receive_json(websocket) for _ in range(20)]
             acks = [message for message in received if message["type"] == "ack"]
             payloads = [message for message in received if message["type"] == "msg"]
             assert len(acks) == 1
@@ -149,12 +174,12 @@ def test_concurrent_duplicate_message_id_is_stored_once():
         assert first_ack == second_ack
         assert first_ack["type"] == "ack"
         assert first_ack["msg_id"] == msg_id
-        assert len(stubs._messages_by_id) == 1
+        assert message_history.get_message_by_msg_id(msg_id) is not None
 
         bob.send_json({"type": "ping"})
         delivered = []
         while True:
-            message = bob.receive_json()
+            message = _receive_json(bob)
             if message["type"] == "pong":
                 break
             delivered.append(message)
@@ -169,13 +194,13 @@ def test_offline_recipient_receives_message_after_sync():
         alice = _connected_socket(stack, client, "alice-token")
         msg_id = str(uuid.uuid4())
         alice.send_json(_private_message(msg_id, "bob", "offline"))
-        assert alice.receive_json()["type"] == "ack"
+        assert _receive_json(alice)["type"] == "ack"
 
         bob = stack.enter_context(
             client.websocket_connect("/ws?token=bob-token&proto=json")
         )
         bob.send_json({"type": "sync", "last_seen_seq": 0})
-        batch = bob.receive_json()
+        batch = _receive_json(bob)
 
         assert batch["type"] == "sync_batch"
         assert len(batch["messages"]) == 1
@@ -193,15 +218,19 @@ def test_sync_filters_orders_and_returns_empty_when_current():
         for index in range(3):
             msg_id = str(uuid.uuid4())
             alice.send_json(_private_message(msg_id, "bob", str(index)))
-            alice.receive_json()
-            bob.receive_json()
+            _receive_json(alice)
+            _receive_json(bob)
 
         bob.send_json({"type": "sync", "last_seen_seq": 1})
-        later = bob.receive_json()["messages"]
+        later = _receive_json(bob)["messages"]
         assert [message["seq"] for message in later] == [2, 3]
 
         bob.send_json({"type": "sync", "last_seen_seq": 3})
-        assert bob.receive_json() == {"type": "sync_batch", "messages": []}
+        assert _receive_json(bob) == {
+            "type": "sync_batch",
+            "messages": [],
+            "has_more": False,
+        }
 
 
 def test_abnormal_disconnect_does_not_disturb_other_clients():
@@ -218,7 +247,7 @@ def test_abnormal_disconnect_does_not_disturb_other_clients():
         assert manager.get_connections("alice") == []
 
         bob.send_json({"type": "ping"})
-        assert bob.receive_json() == {"type": "pong"}
+        assert _receive_json(bob) == {"type": "pong"}
 
 
 def test_unknown_non_object_and_missing_fields_are_rejected():
@@ -233,10 +262,10 @@ def test_unknown_non_object_and_missing_fields_are_rejected():
             '{"type":"msg"}',
         ):
             alice.send_text(frame)
-            assert alice.receive_json()["code"] == "BAD_FORMAT"
+            assert _receive_json(alice)["code"] == "BAD_FORMAT"
 
         alice.send_json({"type": "ping"})
-        assert alice.receive_json() == {"type": "pong"}
+        assert _receive_json(alice) == {"type": "pong"}
 
 
 def test_group_fanout_and_nonmember_rejection_over_websockets():
@@ -257,9 +286,9 @@ def test_group_fanout_and_nonmember_rejection_over_websockets():
                 "payload": "team",
             }
         )
-        assert alice.receive_json()["type"] == "ack"
-        assert bob.receive_json()["msg_id"] == msg_id
-        assert carol.receive_json()["msg_id"] == msg_id
+        assert _receive_json(alice)["type"] == "ack"
+        assert _receive_json(bob)["msg_id"] == msg_id
+        assert _receive_json(carol)["msg_id"] == msg_id
 
         dave.send_json(
             {
@@ -269,7 +298,7 @@ def test_group_fanout_and_nonmember_rejection_over_websockets():
                 "payload": "not allowed",
             }
         )
-        assert dave.receive_json()["code"] == "NOT_IN_GROUP"
+        assert _receive_json(dave)["code"] == "NOT_IN_GROUP"
 
 
 def test_group_message_to_unknown_group_returns_group_not_found():
@@ -286,7 +315,7 @@ def test_group_message_to_unknown_group_returns_group_not_found():
             }
         )
 
-        assert alice.receive_json()["code"] == "GROUP_NOT_FOUND"
+        assert _receive_json(alice)["code"] == "GROUP_NOT_FOUND"
 
 
 def test_two_devices_receive_forward_without_origin_echo():
@@ -299,9 +328,9 @@ def test_two_devices_receive_forward_without_origin_echo():
         msg_id = str(uuid.uuid4())
 
         origin.send_json(_private_message(msg_id, "bob"))
-        assert origin.receive_json()["type"] == "ack"
-        assert other_device.receive_json()["msg_id"] == msg_id
-        assert bob.receive_json()["msg_id"] == msg_id
+        assert _receive_json(origin)["type"] == "ack"
+        assert _receive_json(other_device)["msg_id"] == msg_id
+        assert _receive_json(bob)["msg_id"] == msg_id
 
         origin.send_json({"type": "ping"})
-        assert origin.receive_json() == {"type": "pong"}
+        assert _receive_json(origin) == {"type": "pong"}

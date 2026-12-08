@@ -1,62 +1,55 @@
-"""Member 3 Protocol A: the single JSON contract used by the submitted client."""
+"""JSON text-frame codec used by the WebSocket server and browser client."""
+
 import json
-from datetime import datetime, timezone
-import message_history
+from typing import Any
 
-MAX_FRAME = 32_768
-class ProtocolError(ValueError): pass
-CLIENT_FIELDS = {
-    "msg":{"type","msg_id","recipient","payload"}, "group_msg":{"type","msg_id","group_id","payload"},
-    "sync":{"type","last_seen_seq"}, "ping":{"type"}, "pong":{"type"},
-}
-SERVER_TYPES={"msg","group_msg","ack","sync_batch","ping","pong","error"}
+from .common import (
+    BAD_FORMAT,
+    MAX_FRAME,
+    ProtocolError,
+    ordered_envelope,
+    require_valid_envelope,
+    valid_envelope,
+)
 
-def _check_client(obj):
-    if not isinstance(obj,dict) or obj.get("type") not in CLIENT_FIELDS: raise ProtocolError("BAD_FORMAT: unknown type")
-    allowed=CLIENT_FIELDS[obj["type"]]
-    if set(obj)!=allowed: raise ProtocolError("BAD_FORMAT: missing or unexpected field")
-    if obj["type"]=="sync" and (not isinstance(obj["last_seen_seq"],int) or obj["last_seen_seq"]<0): raise ProtocolError("BAD_FORMAT: invalid sequence")
-    if obj["type"]=="group_msg" and (not isinstance(obj["group_id"],int) or obj["group_id"]<1): raise ProtocolError("BAD_FORMAT: invalid group")
-    return obj
 
-def encode_client(obj):
-    text=json.dumps(_check_client(obj),ensure_ascii=False,separators=(",",":"))
-    if len(text.encode("utf-8"))>MAX_FRAME: raise ProtocolError("BAD_FORMAT: frame too large")
-    return text
+def _encode(envelope: dict[str, Any], direction: str) -> str:
+    require_valid_envelope(envelope, direction)
+    frame = json.dumps(
+        ordered_envelope(envelope),
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    if len(frame.encode("utf-8")) > MAX_FRAME:
+        raise ProtocolError(BAD_FORMAT)
+    return frame
 
-def decode(text):
-    if len(text.encode("utf-8"))>MAX_FRAME: raise ProtocolError("BAD_FORMAT: frame too large")
-    try: obj=json.loads(text)
-    except json.JSONDecodeError: raise ProtocolError("BAD_FORMAT: invalid JSON") from None
-    obj=_check_client(obj)
-    if obj["type"]=="msg": return {"type":"send","msg_id":obj["msg_id"],"kind":"private","to":obj["recipient"],"body":obj["payload"]}
-    if obj["type"]=="group_msg":
-        name=message_history.group_name(obj["group_id"])
-        return {"type":"send","msg_id":obj["msg_id"],"kind":"group","to":name or str(obj["group_id"]),"group_id":obj["group_id"],"body":obj["payload"]}
-    if obj["type"]=="sync": return {"type":"sync","last_seq":obj["last_seen_seq"]}
-    return {"type":obj["type"]}
 
-def _created(ts): return datetime.fromtimestamp(float(ts),timezone.utc).isoformat().replace("+00:00","Z")
-def _group_id(name):
-    for group in message_history.list_groups():
-        if group["name"]==name:return group["id"]
-    return 0
+def encode_json(envelope: dict[str, Any]) -> str:
+    """Encode a server-to-client envelope as a canonical JSON text frame."""
+    return _encode(envelope, "server_to_client")
 
-def encode(msg):
-    typ=msg.get("type")
-    if typ=="msg":
-        if msg.get("kind")=="group":
-            out={"type":"group_msg","msg_id":msg["msg_id"],"seq":int(msg["seq"]),"sender":msg["sender"],"group_id":msg.get("group_id") or _group_id(msg["to"]),"payload":msg["body"],"created_at":_created(msg["ts"])}
-        else: out={"type":"msg","msg_id":msg["msg_id"],"seq":int(msg["seq"]),"sender":msg["sender"],"recipient":msg["to"],"payload":msg["body"],"created_at":_created(msg["ts"])}
-    elif typ=="ack": out={"type":"ack","msg_id":msg["msg_id"],"seq":int(msg["seq"])}
-    elif typ=="error": out={"type":"error","code":"BAD_FORMAT","detail":msg.get("reason","")}
-    elif typ in {"ping","pong"}: out={"type":typ}
-    elif typ=="sync_done": out={"type":"sync_batch","messages":[]}
-    else: out={"type":"pong"}
-    return json.dumps(out,ensure_ascii=False,separators=(",",":"))
 
-def decode_server(text):
-    try: obj=json.loads(text)
-    except json.JSONDecodeError: raise ProtocolError("invalid server JSON") from None
-    if obj.get("type") not in SERVER_TYPES: raise ProtocolError("invalid server type")
-    return obj
+def encode_client(envelope: dict[str, Any]) -> str:
+    """Encode a client-to-server envelope, primarily for protocol tests."""
+    return _encode(envelope, "client_to_server")
+
+
+def decode_text(frame: str, direction: str) -> dict[str, Any] | str:
+    """Decode and validate one JSON frame for the supplied direction."""
+    if not isinstance(frame, str) or len(frame.encode("utf-8")) > MAX_FRAME:
+        return BAD_FORMAT
+    try:
+        envelope = json.loads(frame)
+    except (json.JSONDecodeError, UnicodeError):
+        return BAD_FORMAT
+    return envelope if valid_envelope(envelope, direction) else BAD_FORMAT
+
+
+def decode_client(frame: str) -> dict[str, Any] | str:
+    return decode_text(frame, "client_to_server")
+
+
+def decode_server(frame: str) -> dict[str, Any] | str:
+    return decode_text(frame, "server_to_client")

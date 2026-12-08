@@ -13,3 +13,7 @@ PING_INTERVAL = 25
 PONG_TIMEOUT = 10
 # Maximum number of message IDs retained for duplicate detection.
 DEDUPE_CACHE_SIZE = 10000
+
+# Per-socket write deadline and offline-sync page size.
+SEND_TIMEOUT_SECONDS = 1.0
+SYNC_BATCH_SIZE = 200

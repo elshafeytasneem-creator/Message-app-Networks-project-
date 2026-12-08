@@ -17,10 +17,10 @@
 | `GET` | `/api/history?with=<user>` | Bearer token | None | `200 [{"seq":42,"msg_id":"<uuid>","sender":"alice","recipient":"bob","payload":"Hello","created_at":"<timestamp>"}]` | `400 BAD_FORMAT`, `401 UNAUTHORIZED`, `404 UNKNOWN_USER` |
 | `GET` | `/api/users` | Bearer token | None | `200 [{"id":1,"username":"alice"}]` | `401 UNAUTHORIZED` |
 | `GET` | `/api/groups` | Bearer token | None | `200 [{"id":3,"name":"Team","member":true}]` | `401 UNAUTHORIZED` |
-| `POST` | `/api/groups` | Bearer token | `{ "name":"<string>" }` | `201 {"id":3,"name":"Team","member":true}` | `400 BAD_FORMAT`, `401 UNAUTHORIZED` |
-| `POST` | `/api/groups/{id}/join` | Bearer token | None | `200 {"id":3,"name":"Team","member":true}` | `400 BAD_FORMAT`, `401 UNAUTHORIZED`, `404 GROUP_NOT_FOUND` |
-| `GET` | `/api/groups/{id}/history` | Bearer token | None | `200 [{"seq":42,"msg_id":"<uuid>","sender":"alice","group_id":3,"payload":"Hello","created_at":"<timestamp>"}]` | `400 BAD_FORMAT`, `401 UNAUTHORIZED`, `403 NOT_IN_GROUP`, `404 GROUP_NOT_FOUND` |
-| `GET` | `/stats` | No | None | `200 {"active_connections":<integer>,"messages_sent":<integer>,"messages_received":<integer>,"messages_per_second":<number>,"bytes_sent":<integer>,"bytes_received":<integer>,"bytes_per_second":<number>}` | None |
+| `POST` | `/api/groups` | Bearer token | `{ "name":"<string>" }` | `201 {"id":3,"name":"Team"}` | `400 BAD_FORMAT`, `401 UNAUTHORIZED` |
+| `POST` | `/api/groups/{id}/join` | Bearer token | None | `200 {"id":3,"name":"Team","joined":true}` | `400 BAD_FORMAT`, `401 UNAUTHORIZED`, `404 GROUP_NOT_FOUND` |
+| `GET` | `/api/history?group_id=<id>` | Bearer token | None | `200 [{"seq":42,"msg_id":"<uuid>","sender":"alice","group_id":3,"payload":"Hello","created_at":"<timestamp>"}]` | `400 BAD_FORMAT`, `401 UNAUTHORIZED`, `403 NOT_IN_GROUP`, `404 GROUP_NOT_FOUND` |
+| `GET` | `/stats` | No | None | `200` with the seven contract counters plus M4 dashboard fields | None |
 | `GET` | `/` | No | None | `200 text/html` serving `client/index.html` | `404` if the client file is missing |
 
 ### Error Response Format
@@ -29,9 +29,10 @@
 - HTTP status mappings below apply to REST responses. WebSocket errors carry the listed code without an HTTP status.
 - Failed login returns the same `401 UNAUTHORIZED` for an unknown username and an incorrect password.
 - `GET /api/groups` lists all groups visible to the authenticated user, including groups they have not joined. `member` is a boolean for that user; clients must use it to choose between joining and opening a group.
-- Creating a group automatically makes its creator a member. Joining an existing group is idempotent and returns `member: true`, including when the user was already a member.
+- Creating a group automatically makes its creator a member and returns `{id,name}`. Joining an existing group is idempotent and returns `{id,name,joined:true}`, including when the user was already a member.
 - Group history is available only to members. A nonexistent group returns `404 GROUP_NOT_FOUND`; an existing group the caller has not joined returns `403 NOT_IN_GROUP`.
 - WebSocket private-message recipient names are resolved case-insensitively; the server routes to and returns the canonical username. For a group message, return `GROUP_NOT_FOUND` for a nonexistent group and `NOT_IN_GROUP` when the sender is not a member.
+- `/stats` counts every successfully received or sent WebSocket text frame, including sync and keepalive frames. Byte totals use the UTF-8 frame length; rates use the combined sent/received frames and bytes over M4's five-second sliding window. Its dashboard fields include `peak_connections`, `total_connections`, `connections_by_proto`, `uptime_seconds`, and `window_seconds`.
 
 | Code | Meaning |
 |---|---|
@@ -60,15 +61,16 @@
 5. The server validates the token; invalid/missing token sends an error and closes code `1008`.
 6. The server adds an active connection for this user. A user may have multiple simultaneous connections (for example, on multiple devices); each is tracked separately and receives applicable fan-out.
 7. The client immediately sends `sync` with stored `last_seen_seq`, or `0` for a new client.
-8. The server replies `sync_batch` with all sent, received, and member-group messages whose `seq` is greater than `last_seen_seq`, ordered by `seq`.
-9. The client sends `msg` or `group_msg`, including a client-generated UUID `msg_id`.
-10. The server checks for `msg_id` uniqueness.
-11. On duplicate, the server resends the existing ACK and performs no DB insert or forwarding.
-12. On a new message, the server validates recipient/group membership, stores the message, obtains its `seq`, and sends ACK to the sender.
-13. The server forwards the message to eligible online clients.
-14. The sender keeps the message pending and resends every 3 seconds until ACK arrives.
-15. The server/clients exchange `ping` and `pong` for keepalive.
-16. On socket close or process disconnect, the server removes the active connection and no message is marked delivered based only on socket close.
+8. The server replies `sync_batch` with sent, received, and member-group messages whose `seq` is greater than `last_seen_seq`, ordered by `seq`. A batch contains at most 200 messages and stays within the negotiated codec's frame-size limit, so it may contain fewer than 200.
+9. When `has_more` is true, the client immediately sends another `sync` using the highest `seq` in the received batch. It continues until `has_more` is false.
+10. The client sends `msg` or `group_msg`, including a client-generated UUID `msg_id`.
+11. The server checks for `msg_id` uniqueness.
+12. On duplicate, the server resends the existing ACK and performs no DB insert or forwarding.
+13. On a new message, the server validates recipient/group membership, stores the message, obtains its `seq`, and sends ACK to the sender.
+14. The server forwards the message to eligible online clients.
+15. The sender keeps the message pending and resends every 3 seconds until ACK arrives.
+16. The server/clients exchange `ping` and `pong` for keepalive.
+17. On socket close or process disconnect, the server removes the active connection and no message is marked delivered based only on socket close.
 
 ## Delivery and Dedupe Rules
 - `msg_id` is a UUID created once by the sender client.
@@ -84,8 +86,10 @@
 
 ## Sync Rules
 - Sync is sent after every connect and reconnect, not only after a long disconnect.
-- `last_seen_seq` is the highest `seq` already acknowledged by local client state.
+- `last_seen_seq` is the highest `seq` processed from a validated, ordered sync batch. Live messages and ACKs do not advance the durable sync cursor.
 - The server returns `seq > last_seen_seq`.
+- Each batch contains at most 200 messages and must fit within the selected codec's maximum frame size; frame size can require smaller batches.
+- If `has_more` is true, the client immediately requests the next batch from the highest sequence in the current batch, repeating until false.
 - Private outbound and inbound messages are included.
 - Group messages are included only for groups the user belongs to.
 - Results are returned in ascending `seq`.
