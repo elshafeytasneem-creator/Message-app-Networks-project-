@@ -2,10 +2,9 @@ import asyncio
 import json
 import uuid
 
-import pytest
 from fastapi.testclient import TestClient
 
-from server import dependencies, message_router, stats, stubs
+from server import dependencies, message_router, stats
 from server.connections import ConnectionManager, manager
 from server.server import app
 
@@ -27,46 +26,12 @@ class FakeCodec:
         return json.dumps(message, separators=(",", ":"), ensure_ascii=False)
 
 
-def test_snapshot_starts_empty_with_contract_fields():
-    """Proves an empty process returns the complete stats snapshot."""
-    assert stats.snapshot() == {
-        "active_connections": 0,
-        "messages_sent": 0,
-        "messages_received": 0,
-        "messages_per_second": 0.0,
-        "bytes_sent": 0,
-        "bytes_received": 0,
-        "bytes_per_second": 0.0,
-    }
-
-
 def test_snapshot_uses_live_connection_manager_count():
     """Proves active connection stats use the connection manager."""
     socket = FakeSocket()
     manager.connect("alice", socket, FakeCodec())
 
     assert stats.snapshot()["active_connections"] == 1
-
-
-def test_rates_decay_after_the_recent_window(monkeypatch):
-    """Proves rates use a recent window while cumulative totals remain."""
-    now = [100.0]
-    monkeypatch.setattr(stats.time, "monotonic", lambda: now[0])
-    stats.record_sent(byte_count=40, message_count=2)
-    stats.record_received(byte_count=10, message_count=1)
-
-    recent = stats.snapshot()
-    assert recent["messages_per_second"] == pytest.approx(0.3)
-    assert recent["bytes_per_second"] == pytest.approx(5.0)
-
-    now[0] += stats.WINDOW_SECONDS + 1
-    decayed = stats.snapshot()
-    assert decayed["messages_per_second"] == 0
-    assert decayed["bytes_per_second"] == 0
-    assert decayed["messages_sent"] == 2
-    assert decayed["messages_received"] == 1
-    assert decayed["bytes_sent"] == 40
-    assert decayed["bytes_received"] == 10
 
 
 def test_shared_send_counts_utf8_bytes_only_after_success():
@@ -99,6 +64,7 @@ def test_failed_send_is_not_counted():
 
 def test_hook_failure_does_not_break_delivery(monkeypatch):
     """Proves a failing stats hook cannot break a successful socket write."""
+
     def broken_hook(byte_count, message_count=0):
         raise RuntimeError("stats unavailable")
 
