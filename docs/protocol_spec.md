@@ -33,7 +33,7 @@
 | `group_msg` | `type`, `msg_id`, `group_id`, `payload` | `type`, `msg_id`, `seq`, `sender`, `group_id`, `payload`, `created_at` |
 | `ack` | None | `type`, `msg_id`, `seq` |
 | `sync` | `type`, `last_seen_seq` | None |
-| `sync_batch` | None | `type`, `messages` |
+| `sync_batch` | None | `type`, `messages`, `has_more` |
 | `ping` | `type` | `type` |
 | `pong` | `type` | `type` |
 | `error` | None | `type`, `code`, `detail` |
@@ -59,7 +59,7 @@ sync:
 {"type":"sync","last_seen_seq":41}
 
 sync_batch:
-{"type":"sync_batch","messages":[{"type":"msg","msg_id":"7c9e6679-7425-40de-944b-e07fc1f90ae7","seq":42,"sender":"alice","recipient":"bob","payload":"Hello","created_at":"2026-12-04T21:57:16Z"}]}
+{"type":"sync_batch","messages":[{"type":"msg","msg_id":"7c9e6679-7425-40de-944b-e07fc1f90ae7","seq":42,"sender":"alice","recipient":"bob","payload":"Hello","created_at":"2026-12-04T21:57:16Z"}],"has_more":false}
 
 ping:
 {"type":"ping"}
@@ -87,7 +87,7 @@ error:
 | `group_msg` | `msg_id`, `group_id`, `PAYLOAD` | `msg_id`, `seq`, `sender`, `group_id`, `PAYLOAD`, `created_at` |
 | `ack` | None | `msg_id`, `seq` |
 | `sync` | `last_seen_seq` | None |
-| `sync_batch` | None | `count`, `PAYLOAD` |
+| `sync_batch` | None | `count`, `has_more`, `PAYLOAD` |
 | `ping` | None | None |
 | `pong` | None | None |
 | `error` | None | `code`, `PAYLOAD` |
@@ -125,7 +125,7 @@ sync:
 C1|sync|last_seen_seq=41
 
 sync_batch:
-C1|sync_batch|count=1|PAYLOAD=C1\|msg\|msg_id=7c9e6679-7425-40de-944b-e07fc1f90ae7\|seq=42\|sender=alice\|recipient=bob\|created_at=2026-12-04T21:57:16Z\|PAYLOAD=Hello
+C1|sync_batch|count=1|has_more=false|PAYLOAD=C1\|msg\|msg_id=7c9e6679-7425-40de-944b-e07fc1f90ae7\|seq=42\|sender=alice\|recipient=bob\|created_at=2026-12-04T21:57:16Z\|PAYLOAD=Hello
 
 ping:
 C1|ping
@@ -152,8 +152,10 @@ C1|error|code=BAD_FORMAT|PAYLOAD=Missing\|msg_id
 - `group_id`, `recipient`, `sender`, and `created_at` must satisfy the message direction/type rules.
 - Private messages require `recipient`; group messages require `group_id`.
 - A private message must not include `group_id`, and a group message must not include `recipient`.
+- Private-message recipient names are resolved case-insensitively and server responses use the canonical lowercase username.
+- A group message for a nonexistent group receives `GROUP_NOT_FOUND`; a sender who is not a member receives `NOT_IN_GROUP`.
 - `sync.messages` must be in strictly increasing `seq` order.
-- Server sends `DUPLICATE` only as an informational `error` response and never stores or forwards the original message again.
+- A repeated `msg_id` receives the original ACK and is not stored or forwarded again; it does not produce a WebSocket `DUPLICATE` error.
 
 ## ACK and Sync
 - ACK fields: Protocol A `{"type":"ack","msg_id":"<uuid>","seq":<integer>}` or Protocol B `C1|ack|msg_id=<uuid>|seq=<integer>`.
@@ -161,7 +163,9 @@ C1|error|code=BAD_FORMAT|PAYLOAD=Missing\|msg_id
 - ACK timeout is 3 seconds; resend is stopped only after ACK.
 - `sync` fields: Protocol A `{"type":"sync","last_seen_seq":<integer>}` or Protocol B `C1|sync|last_seen_seq=<integer>`.
 - `sync_batch` contains private, sent, and member-group messages with `seq > last_seen_seq`, in ascending `seq`.
-- The client sends sync immediately after connect/reconnect and skips a `msg_id` already present locally.
+- Each sync batch contains at most 200 messages and must fit within the selected codec's 32,768-byte frame limit, so frame size can require fewer than 200 messages. `has_more` is true when additional messages remain. If it is true, the client immediately sends another sync starting from the highest sequence in the received batch; it repeats until `has_more` is false.
+- The client sends sync immediately after connect/reconnect. It advances its durable cursor only after processing an ordered sync batch; live messages and ACKs do not advance that cursor. This lets a later sync recover a lower-sequence live message that arrived out of order. Already-known `msg_id` values are skipped.
+- Reusing a stored `msg_id` from another sender, or for a different recipient/group, is rejected with `BAD_FORMAT`. A matching retry from the original sender receives the original ACK and is not stored or forwarded again.
 
 ## Size Comparison
 The following represents identical private message text.

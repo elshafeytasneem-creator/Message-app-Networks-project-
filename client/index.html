@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chat</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+  <!-- Screen 1: Login / Register -->
+  <section id="screen-login" class="screen active">
+    <h1>Chat App</h1>
+    <form id="login-form">
+      <input id="username" type="text" placeholder="Username" autocomplete="username" required>
+      <input id="password" type="password" placeholder="Password" autocomplete="current-password" required>
+      <button type="submit" id="login-btn">Login</button>
+      <button type="button" id="toggle-mode" class="link-btn">No account? Register</button>
+    </form>
+    <p id="login-error" class="error"></p>
+  </section>
+
+  <!-- Screen 2: Users and groups -->
+  <section id="screen-list" class="screen">
+    <header class="bar">
+      <span id="me-name">Me</span>
+      <select id="protocol-select" title="Protocol">
+        <option value="json">Protocol A (JSON)</option>
+        <option value="custom">Protocol B (Custom)</option>
+      </select>
+      <span id="conn-status" class="status offline">offline</span>
+      <button id="logout-btn" class="link-btn">Logout</button>
+    </header>
+    <div id="list-scroll">
+      <h2 class="section-title">Users</h2>
+      <ul id="user-list" class="chat-list"></ul>
+      <h2 class="section-title">Groups</h2>
+      <ul id="group-list" class="chat-list"></ul>
+    </div>
+    <button id="new-group-btn" class="fab">+ Group</button>
+  </section>
+
+  <!-- Screen 3: One chat (private or group) -->
+  <section id="screen-chat" class="screen">
+    <header class="bar">
+      <button id="back-btn" class="link-btn">&larr;</button>
+      <span id="chat-title">Chat</span>
+    </header>
+    <div id="messages"></div>
+    <form id="send-form" class="input-bar">
+      <textarea id="msg-input" rows="2" placeholder="Type a message" autocomplete="off"></textarea>
+      <button type="submit">Send</button>
+    </form>
+  </section>
+
+  <div id="toast" class="toast"></div>
+
+  <script src="codecs.js"></script>
+  <script src="ws_client.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

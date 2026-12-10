@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Server monitor</title>
+<!-- Live metrics dashboard (M4). Polls GET /stats once a second. No external
+     files: phones on a hotspot may have no internet access. -->
+<style>
+  :root {
+    --bg: #eef1f4; --panel: #ffffff; --ink: #14213d; --muted: #5c677d;
+    --line: #d5dbe3; --accent: #0b7a75; --accent2: #c2571a; --ok: #1f8a4c; --bad: #b3261e;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0f1722; --panel: #172233; --ink: #e8edf5; --muted: #9aa8bd;
+      --line: #28364b; --accent: #3cc4bb; --accent2: #f0925a; --ok: #4fd18a; --bad: #ff8a80;
+      color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--ink); }
+  body {
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom));
+    max-width: 960px; margin: 0 auto;
+  }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+  h1 { font-size: 20px; margin: 0; font-weight: 650; letter-spacing: -0.01em; }
+  .status { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--bad); }
+  .live .dot { background: var(--ok); }
+  .num { font-variant-numeric: tabular-nums; }
+
+  .hero { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px 10px; }
+  .hero-top { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 24px; }
+  .big { font-size: 44px; line-height: 1; font-weight: 700; color: var(--accent); }
+  .big small { font-size: 15px; font-weight: 500; color: var(--muted); margin-left: 6px; }
+  .legend { color: var(--muted); font-size: 13px; }
+  .legend b { color: var(--ink); font-weight: 600; }
+  canvas { display: block; width: 100%; height: 150px; margin-top: 8px; }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-top: 10px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .card .label { color: var(--muted); font-size: 13px; }
+  .card .value { font-size: 24px; font-weight: 650; margin-top: 2px; }
+  .card .sub { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+
+  h2 { font-size: 14px; margin: 18px 0 8px; color: var(--muted); font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  td { padding: 8px 14px; border-top: 1px solid var(--line); }
+  tr:first-child td { border-top: 0; }
+  td:last-child { text-align: right; font-weight: 600; }
+  .empty { color: var(--muted); padding: 10px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+  .theme { background: none; border: 1px solid var(--line); color: var(--muted); border-radius: 6px; padding: 4px 10px; font: inherit; font-size: 13px; cursor: pointer; }
+  .theme:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Server monitor</h1>
+  <div class="status" id="status"><span class="dot"></span><span id="statusText">Connecting…</span>
+    <button class="theme" id="theme" type="button">Theme</button></div>
+</header>
+
+<section class="hero" aria-label="Traffic over the last 60 seconds">
+  <div class="hero-top">
+    <div class="big num"><span id="mps">0</span><small>messages / s</small></div>
+    <div class="legend">
+      <span style="color:var(--accent)">■</span> <b>messages / s</b> &nbsp;
+      <span style="color:var(--accent2)">■</span> <b>active connections</b> &nbsp; last 60 s
+    </div>
+  </div>
+  <canvas id="chart" aria-label="Messages per second and active connections over time"></canvas>
+</section>
+
+<div class="grid">
+  <div class="card"><div class="label">Active connections</div><div class="value num" id="active">0</div><div class="sub num">peak <span id="peak">0</span> · opened <span id="total">0</span></div></div>
+  <div class="card"><div class="label">Throughput</div><div class="value num" id="bps">0 B/s</div><div class="sub">both directions, 5 s average</div></div>
+  <div class="card"><div class="label">Received by server</div><div class="value num" id="mrx">0</div><div class="sub num" id="brx">0 B</div></div>
+  <div class="card"><div class="label">Sent by server</div><div class="value num" id="mtx">0</div><div class="sub num" id="btx">0 B</div></div>
+  <div class="card"><div class="label">Uptime</div><div class="value num" id="uptime">0s</div><div class="sub">since stats were reset</div></div>
+</div>
+
+<h2>Connections by protocol</h2>
+<div id="protos"></div>
+
+<script>
+(function () {
+  "use strict";
+  var POLL_MS = 1000, POINTS = 60;
+  var $ = function (id) { return document.getElementById(id); };
+  var rates = [], conns = [], failures = 0;
+
+  function fmtBytes(n) {
+    if (n < 1024) return Math.round(n) + " B";
+    if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+    return (n / 1048576).toFixed(2) + " MB";
+  }
+  function fmtUptime(s) {
+    s = Math.floor(s);
+    var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+    return h ? h + "h " + m + "m" : m ? m + "m " + r + "s" : r + "s";
+  }
+  function css(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+
+  function draw() {
+    var c = $("chart"), dpr = window.devicePixelRatio || 1;
+    var w = c.clientWidth, h = c.clientHeight;
+    if (!w) return;
+    c.width = w * dpr; c.height = h * dpr;
+    var g = c.getContext("2d");
+    g.scale(dpr, dpr);
+    g.clearRect(0, 0, w, h);
+    var padL = 34, padB = 16, padT = 6, plotW = w - padL - 4, plotH = h - padB - padT;
+
+    function series(data, color, fill) {
+      var max = Math.max.apply(null, data.concat([1]));
+      var top = Math.max(1, Math.ceil(max * 1.15));
+      return { data: data, color: color, top: top, fill: fill };
+    }
+    var a = series(rates, css("--accent"), true), b = series(conns, css("--accent2"), false);
+
+    // grid + left axis labelled for messages/s
+    g.strokeStyle = css("--line"); g.fillStyle = css("--muted"); g.lineWidth = 1;
+    g.font = "11px system-ui, sans-serif"; g.textAlign = "right";
+    for (var i = 0; i <= 2; i++) {
+      var y = padT + plotH - (plotH * i / 2);
+      g.beginPath(); g.moveTo(padL, y); g.lineTo(w - 4, y); g.stroke();
+      g.fillText(String(Math.round(a.top * i / 2)), padL - 5, y + 3);
+    }
+    g.textAlign = "left"; g.fillText("60 s ago", padL, h - 3);
+    g.textAlign = "right"; g.fillText("now", w - 4, h - 3);
+
+    [b, a].forEach(function (s) {  // connections underneath, traffic on top
+      if (!s.data.length) return;
+      var scale = s === a ? a.top : Math.max(b.top, 1);
+      var step = plotW / (POINTS - 1), x0 = padL + plotW - step * (s.data.length - 1);
+      g.beginPath();
+      s.data.forEach(function (v, i) {
+        var x = x0 + i * step, y = padT + plotH - (v / scale) * plotH;
+        i ? g.lineTo(x, y) : g.moveTo(x, y);
+      });
+      g.strokeStyle = s.color; g.lineWidth = 2; g.lineJoin = "round"; g.stroke();
+      if (s.fill) {
+        g.lineTo(x0 + (s.data.length - 1) * step, padT + plotH); g.lineTo(x0, padT + plotH); g.closePath();
+        g.globalAlpha = 0.12; g.fillStyle = s.color; g.fill(); g.globalAlpha = 1;
+      }
+    });
+  }
+
+  function render(s) {
+    $("mps").textContent = s.messages_per_second;
+    $("active").textContent = s.active_connections;
+    $("peak").textContent = s.peak_connections;
+    $("total").textContent = s.total_connections;
+    $("bps").textContent = fmtBytes(s.bytes_per_second) + "/s";
+    $("mrx").textContent = s.messages_received.toLocaleString();
+    $("mtx").textContent = s.messages_sent.toLocaleString();
+    $("brx").textContent = fmtBytes(s.bytes_received);
+    $("btx").textContent = fmtBytes(s.bytes_sent);
+    $("uptime").textContent = fmtUptime(s.uptime_seconds);
+
+    var box = $("protos"), names = Object.keys(s.connections_by_proto || {});
+    box.textContent = "";
+    if (!names.length) {
+      var e = document.createElement("div"); e.className = "empty";
+      e.textContent = "No clients have connected yet."; box.appendChild(e);
+    } else {
+      var t = document.createElement("table");
+      names.sort().forEach(function (n) {
+        var r = t.insertRow(), a = r.insertCell(), b = r.insertCell();
+        a.textContent = n === "json" ? "Protocol A (json)" : n === "custom" ? "Protocol B (custom)" : n;
+        b.textContent = s.connections_by_proto[n]; b.className = "num";
+      });
+      box.appendChild(t);
+    }
+    rates.push(s.messages_per_second); conns.push(s.active_connections);
+    if (rates.length > POINTS) { rates.shift(); conns.shift(); }
+    draw();
+  }
+
+  function setStatus(live, text) {
+    $("status").className = "status" + (live ? " live" : "");
+    $("statusText").textContent = text;
+  }
+
+  function poll() {
+    fetch("/stats", { cache: "no-store" })
+      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then(function (s) { failures = 0; setStatus(true, "Live"); render(s); })
+      .catch(function () { failures++; setStatus(false, failures > 1 ? "Server unreachable" : "Retrying…"); });
+  }
+
+  $("theme").addEventListener("click", function () {
+    var root = document.documentElement;
+    var dark = getComputedStyle(root).colorScheme === "dark";
+    root.setAttribute("data-theme", dark ? "light" : "dark");
+    if (!dark) {  // force dark values even if the OS is light
+      root.style.setProperty("--bg", "#0f1722"); root.style.setProperty("--panel", "#172233");
+      root.style.setProperty("--ink", "#e8edf5"); root.style.setProperty("--muted", "#9aa8bd");
+      root.style.setProperty("--line", "#28364b"); root.style.setProperty("--accent", "#3cc4bb");
+      root.style.setProperty("--accent2", "#f0925a"); root.style.colorScheme = "dark";
+    } else {
+      ["--bg","--panel","--ink","--muted","--line","--accent","--accent2"].forEach(function (k) { root.style.removeProperty(k); });
+      root.style.colorScheme = "light";
+    }
+    draw();
+  });
+  window.addEventListener("resize", draw);
+  poll(); setInterval(poll, POLL_MS);
+})();
+</script>
+</body>
+</html>
