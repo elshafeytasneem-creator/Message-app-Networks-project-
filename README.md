@@ -64,7 +64,7 @@ in-browser mock instead.
 - Include environment, laptop IP, client devices, and test counts.
 
 ## Team and Contributions
-- M1 [name: ___]:
-- M2 [name: ___]:
-- M3 [name: ___]:
-- M4 [name: ___]:
+- M1 [name: Tasneem]:
+- M2 [name:salma]:
+- M3 [name: karim]:
+- M4 [name: sarah]:
