@@ -1,7 +1,0 @@
-fastapi
-uvicorn[standard]
-bcrypt
-websockets
-# Test dependencies
-pytest
-httpx
