@@ -1,0 +1,17 @@
+== Encode/decode micro-benchmark ==
+{'protocol': 'json', 'frame_bytes': 112, 'encode_decode_us': 4.0}
+{'protocol': 'custom', 'frame_bytes': 92, 'encode_decode_us': 8.9}
+
+== End-to-end latency and scalability ==
+{'protocol': 'json', 'clients': 2, 'delivered': '40/40', 'avg_latency_ms': 3.33, 'p95_latency_ms': 4.43, 'throughput_msg_s': 184.7}
+{'protocol': 'json', 'clients': 5, 'delivered': '100/100', 'avg_latency_ms': 5.41, 'p95_latency_ms': 14.56, 'throughput_msg_s': 470.5}
+{'protocol': 'json', 'clients': 10, 'delivered': '200/200', 'avg_latency_ms': 10.54, 'p95_latency_ms': 35.1, 'throughput_msg_s': 898.6}
+{'protocol': 'json', 'clients': 25, 'delivered': '500/500', 'avg_latency_ms': 75.98, 'p95_latency_ms': 201.19, 'throughput_msg_s': 1387.0}
+{'protocol': 'json', 'clients': 50, 'delivered': '1000/1000', 'avg_latency_ms': 246.82, 'p95_latency_ms': 504.31, 'throughput_msg_s': 1290.8}
+{'protocol': 'custom', 'clients': 2, 'delivered': '40/40', 'avg_latency_ms': 4.04, 'p95_latency_ms': 8.57, 'throughput_msg_s': 186.2}
+{'protocol': 'custom', 'clients': 5, 'delivered': '100/100', 'avg_latency_ms': 9.4, 'p95_latency_ms': 43.35, 'throughput_msg_s': 469.6}
+{'protocol': 'custom', 'clients': 10, 'delivered': '200/200', 'avg_latency_ms': 13.35, 'p95_latency_ms': 40.48, 'throughput_msg_s': 897.0}
+{'protocol': 'custom', 'clients': 25, 'delivered': '500/500', 'avg_latency_ms': 75.61, 'p95_latency_ms': 199.78, 'throughput_msg_s': 1183.2}
+{'protocol': 'custom', 'clients': 50, 'delivered': '1000/1000', 'avg_latency_ms': 262.15, 'p95_latency_ms': 588.82, 'throughput_msg_s': 1138.0}
+
+Saved results.csv
